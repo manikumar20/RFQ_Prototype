@@ -1,0 +1,85 @@
+<html><head><meta charset="utf-8"><title>PrintRFXEncode</title></head><body>
+<!-- PrintRFXEncode -->
+<h1>Kuwait National Refining Company K.S.C.</h1>
+<table>
+<tr><td class="fieldLabel">Event Name</td><td class="fieldValue">Doc4410298 - Instrumentation Spares</td></tr>
+<tr><td class="fieldLabel">Currency</td><td class="fieldValue">KWD</td></tr>
+<tr><td class="fieldLabel">Due Date</td><td class="fieldValue">2026-10-12</td></tr>
+<tr><td class="fieldLabel">Incoterms</td><td class="fieldValue">CIF Shuwaikh</td></tr>
+</table>
+<table class="titleFieldValue"><tr><td class="titleFieldValue">1 Line Items</td></tr></table>
+
+<table class="lineItem">
+<tr><td class="titleFieldValue">1.1 TRANSMITTER, PRESSURE P/N: 3051CD2A02A1AH2B1</td></tr>
+<tr><td class="fieldLabel">Description</td><td class="descriptionFieldValue">TRANSMITTER, PRESSURE P/N: 3051CD2A02A1AH2B1</td></tr>
+<tr><td class="fieldLabel">Quantity</td><td class="fieldValue">4 EA</td></tr>
+<tr><td class="fieldLabel">Need By Date</td><td class="fieldValue">2026-10-12</td></tr>
+<tr><td class="fieldLabel">InternalNote</td><td class="fieldValue">
+<div>MANUFACTURER: EMERSON PROCESS MANAGEMENT</div>
+<div>Manufacturer Part Number: 3051CD2A02A1AH2B1</div>
+<div>Manufacturer number: 100452 - EMERSON PROCESS MANAGEMENT</div>
+<div>Manufacturer Part Number: EJA110E-JMS5J-912EB</div>
+<div>Manufacturer number: 100871 - YOKOGAWA ELECTRIC CORP</div>
+<div>Class: TRANSMITTER,PRESSURE</div>
+<div>Characteristics: Differential pressure, range -250 to 250 mbar, 4-20mA HART, SS316L</div>
+</td></tr>
+</table>
+
+<table class="lineItem">
+<tr><td class="titleFieldValue">1.2 VALVE, SOLENOID 3-WAY 24VDC</td></tr>
+<tr><td class="fieldLabel">Description</td><td class="descriptionFieldValue">VALVE, SOLENOID 3-WAY 24VDC</td></tr>
+<tr><td class="fieldLabel">Quantity</td><td class="fieldValue">10 EA</td></tr>
+<tr><td class="fieldLabel">Need By Date</td><td class="fieldValue">2026-10-12</td></tr>
+<tr><td class="fieldLabel">InternalNote</td><td class="fieldValue">
+<div>MANUFACTURER: ASCO</div>
+<div>Manufacturer Part Number: EF8320G184</div>
+<div>Manufacturer number: 100233 - ASCO</div>
+<div>Class: VALVE,SOLENOID</div>
+<div>Characteristics: 1/4in NPT, SS body, Ex d, 24VDC coil</div>
+</td></tr>
+</table>
+
+<table class="lineItem">
+<tr><td class="titleFieldValue">1.3 GASKET, SPIRAL WOUND 4IN CL600</td></tr>
+<tr><td class="fieldLabel">Description</td><td class="descriptionFieldValue">GASKET, SPIRAL WOUND 4IN CL600</td></tr>
+<tr><td class="fieldLabel">Quantity</td><td class="fieldValue">50 EA</td></tr>
+<tr><td class="fieldLabel">Need By Date</td><td class="fieldValue">2026-10-12</td></tr>
+<tr><td class="fieldLabel">InternalNote</td><td class="fieldValue">
+<div>MANUFACTURER: FLEXITALLIC</div>
+<div>Manufacturer Part Number: CGI-4-600-316-FG</div>
+<div>Manufacturer number: 100119 - FLEXITALLIC</div>
+<div>Class: GASKET,SPIRAL WOUND</div>
+<div>Characteristics: SS316 winding, graphite filler, CS centering ring</div>
+</td></tr>
+</table>
+
+<table class="lineItem">
+<tr><td class="titleFieldValue">1.4 BEARING, BALL 6312-2Z/C3</td></tr>
+<tr><td class="fieldLabel">Description</td><td class="descriptionFieldValue">BEARING, BALL 6312-2Z/C3</td></tr>
+<tr><td class="fieldLabel">Quantity</td><td class="fieldValue">16 EA</td></tr>
+<tr><td class="fieldLabel">Need By Date</td><td class="fieldValue">2026-10-12</td></tr>
+<tr><td class="fieldLabel">InternalNote</td><td class="fieldValue">
+<div>MANUFACTURER: SKF</div>
+<div>Manufacturer Part Number: 6312-2Z/C3</div>
+<div>Manufacturer number: 100050 - SKF</div>
+<div>Manufacturer Part Number: 6312ZZC3</div>
+<div>Manufacturer number: 100061 - NSK LTD</div>
+<div>Class: BEARING,BALL</div>
+<div>Characteristics: Double shielded, C3 clearance</div>
+</td></tr>
+</table>
+
+<table class="lineItem">
+<tr><td class="titleFieldValue">1.5 CABLE, INSTRUMENT 2PR 1.5MM2 ARMOURED</td></tr>
+<tr><td class="fieldLabel">Description</td><td class="descriptionFieldValue">CABLE, INSTRUMENT 2PR 1.5MM2 ARMOURED</td></tr>
+<tr><td class="fieldLabel">Quantity</td><td class="fieldValue">1500 M</td></tr>
+<tr><td class="fieldLabel">Need By Date</td><td class="fieldValue">2026-10-12</td></tr>
+<tr><td class="fieldLabel">InternalNote</td><td class="fieldValue">
+<div>MANUFACTURER: PRYSMIAN</div>
+<div>Manufacturer Part Number: PRY-IS-2P15-SWA</div>
+<div>Manufacturer number: 100377 - PRYSMIAN</div>
+<div>Class: CABLE,INSTRUMENT</div>
+<div>Characteristics: Individually and overall screened, BS EN 50288-7, LSZH sheath</div>
+</td></tr>
+</table>
+</body></html>

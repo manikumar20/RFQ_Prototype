@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "rfq-automation": {
+      "command": "node",
+      "args": ["d:/Aignite Consultants/RFQ_Prototype/mcp-server/dist/server.js"],
+      "env": {
+        "RFQ_API_URL": "http://localhost:3001/api",
+        "RFQ_EMAIL": "admin@demo.example",
+        "RFQ_PASSWORD": "demo"
+      }
+    }
+  }
+}

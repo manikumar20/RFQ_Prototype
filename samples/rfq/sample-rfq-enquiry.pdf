@@ -1,0 +1,33 @@
+%PDF-1.4
+1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj
+2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj
+3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>endobj
+4 0 obj<< /Length 680 >>stream
+BT /F1 10 Tf 40 780 Td 14 TL
+(Request for Quotation) Tj
+T* (RFQ No: RFQ-SAMPLE-2026-001) Tj
+T* (Customer: Acme Industrial Pvt Ltd) Tj
+T* (Currency: USD) Tj
+T* () Tj
+T* (Item  Description                    Manufacturer     Part No        Qty  UOM) Tj
+T* (10    Ball valve SS flanged DN50     Swagelok         SS-45S8        12   EA) Tj
+T* (20    Pressure transmitter 0-10 bar  Endress+Hauser   PMP51-AA       4    EA) Tj
+T* (30    Spiral wound gasket DN50       Flexitallic      CGI-DN50-316   24   PCS) Tj
+T* (40    Solenoid valve 24VDC           ASCO             EF8210G087     6    EA) Tj
+T* (50    Cable gland M20                CMP              A2F-M20        50   PCS) Tj
+ET
+endstream
+endobj
+5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000056 00000 n 
+0000000111 00000 n 
+0000000235 00000 n 
+0000000964 00000 n 
+trailer<< /Size 6 /Root 1 0 R >>
+startxref
+1030
+%%EOF

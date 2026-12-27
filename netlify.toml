@@ -1,0 +1,12 @@
+[build]
+  command = "npm run build --workspace=frontend"
+  publish = "frontend/dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+# Send every address to the app, so refreshing a page does not give a 404.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

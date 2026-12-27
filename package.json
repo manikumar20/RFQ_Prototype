@@ -1,0 +1,21 @@
+{
+  "name": "rfq-automation-v2-prototype",
+  "version": "2.0.0",
+  "private": true,
+  "description": "RFQ Automation Prototype v2 with Full Feature Set",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "concurrently \"npm run dev --workspace=backend\" \"npm run dev --workspace=frontend\"",
+    "build": "npm run build --workspace=backend && npm run build --workspace=frontend",
+    "start": "npm start --workspace=backend",
+    "db:init": "npm run db:init --workspace=backend",
+    "db:seed": "npm run db:seed --workspace=backend",
+    "db:migrate": "npm run db:migrate --workspace=backend"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.0"
+  }
+}

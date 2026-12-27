@@ -1,0 +1,49 @@
+{
+  "name": "rfq-automation-be-v2",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "RFQ Automation Backend v2",
+  "scripts": {
+    "dev": "node --import tsx --watch src/server.ts",
+    "start": "node --import tsx src/server.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "db:init": "node --import tsx config/initDb.ts",
+    "db:reset": "node --import tsx config/initDb.ts --reset",
+    "db:seed": "node --import tsx config/seedDemo.ts",
+    "db:migrate": "node --import tsx config/runMigrations.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.127.0",
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.5.0",
+    "express": "^5.1.0",
+    "helmet": "^8.1.0",
+    "jsonwebtoken": "^9.0.3",
+    "jszip": "^3.10.2",
+    "multer": "^2.4.0",
+    "pdf-lib": "^1.17.1",
+    "pg": "^8.16.0",
+    "tsx": "^4.19.4",
+    "unpdf": "^1.8.1",
+    "word-extractor": "^1.0.4",
+    "xlsx": "^0.18.5",
+    "zod": "^3.25.28"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cors": "^2.8.18",
+    "@types/express": "^5.0.2",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/jszip": "^3.4.0",
+    "@types/multer": "^2.2.0",
+    "@types/node": "^22.15.21",
+    "@types/pg": "^8.15.2",
+    "typescript": "^5.8.3"
+  }
+}
