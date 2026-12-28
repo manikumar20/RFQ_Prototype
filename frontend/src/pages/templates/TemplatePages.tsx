@@ -1,7 +1,11 @@
 import { Fragment, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { Field, PageActions } from "@/components/feedback/PageStatus";
+import {
+  Field,
+  PageActions,
+  ToolbarControls,
+} from "@/components/feedback/PageStatus";
 import { FormPage } from "@/components/layout/FormPage";
 import { ListPage } from "@/components/layout/ListPage";
 import { MasterStatusSelect } from "@/components/masters/MasterStatusSelect";
@@ -198,7 +202,7 @@ export const TemplateListPage = () => {
       toolbar={
         <PageActions>
           <Input
-            className="min-w-[16rem] w-full max-w-md sm:w-[22rem] sm:flex-none"
+            className="w-full sm:w-[22rem] sm:flex-none"
             value={q}
             onChange={(event) => {
               setQ(event.target.value);
@@ -214,11 +218,11 @@ export const TemplateListPage = () => {
             />
             Show inactive
           </label>
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <ToolbarControls>
             <Button asChild>
               <Link to={PATHS.TEMPLATE_NEW}>New RFQ Template</Link>
             </Button>
-          </div>
+          </ToolbarControls>
         </PageActions>
       }
       page={page}

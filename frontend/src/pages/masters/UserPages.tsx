@@ -2,7 +2,11 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { Pencil, Trash2, Eye, EyeOff } from "lucide-react";
 import { toast } from "sonner";
-import { Field, PageActions } from "@/components/feedback/PageStatus";
+import {
+  Field,
+  PageActions,
+  ToolbarControls,
+} from "@/components/feedback/PageStatus";
 import { FormPage } from "@/components/layout/FormPage";
 import { ListPage } from "@/components/layout/ListPage";
 import { Button } from "@/components/ui/button";
@@ -92,17 +96,17 @@ export const UserListPage = () => {
         toolbar={
           <PageActions>
             <Input
-              className="min-w-[16rem] w-full max-w-md sm:w-[22rem] sm:flex-none"
+              className="w-full sm:w-[22rem] sm:flex-none"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder="Search by name, email, or role"
               aria-label="Search users"
             />
-            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            <ToolbarControls>
               <Button asChild>
                 <Link to={PATHS.USER_NEW}>Create User</Link>
               </Button>
-            </div>
+            </ToolbarControls>
           </PageActions>
         }
         page={page}

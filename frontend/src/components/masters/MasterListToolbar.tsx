@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { PageActions } from "@/components/feedback/PageStatus";
+import {
+  PageActions,
+  ToolbarControls,
+  ToolbarGroup,
+} from "@/components/feedback/PageStatus";
 import { Button } from "@/components/ui/button";
 import { CountrySelect } from "@/components/ui/country-select";
 import { Input } from "@/components/ui/input";
@@ -49,43 +53,45 @@ export const MasterListToolbar = ({
 }: MasterListToolbarProps) => (
   <PageActions>
     <Input
-      className="min-w-[16rem] w-full max-w-md sm:w-[22rem] sm:flex-none"
+      className="w-full sm:w-[22rem] sm:flex-none"
       value={q}
       onChange={(event) => onQChange(event.target.value)}
       placeholder={searchPlaceholder}
     />
-    <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-      <div className="w-[14rem]">
-        <CountrySelect
-          id="listCountry"
-          value={country}
-          onChange={onCountryChange}
-          placeholder="All countries"
-          allowClear
-        />
-      </div>
-      <Select
-        value={status || ALL_FILTER_VALUE}
-        onValueChange={(value) =>
-          onStatusChange(value === ALL_FILTER_VALUE ? "" : value)
-        }
-      >
-        <SelectTrigger className="w-[9.5rem]" aria-label="Status">
-          <SelectValue placeholder="All statuses" />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={ALL_FILTER_VALUE}>All statuses</SelectItem>
-          <SelectItem value={MASTER_STATUSES.ACTIVE}>
-            {MASTER_STATUS_LABELS.ACTIVE}
-          </SelectItem>
-          <SelectItem value={MASTER_STATUSES.INACTIVE}>
-            {MASTER_STATUS_LABELS.INACTIVE}
-          </SelectItem>
-        </SelectContent>
-      </Select>
+    <ToolbarControls>
+      <ToolbarGroup>
+        <div className="min-w-0 sm:w-[14rem]">
+          <CountrySelect
+            id="listCountry"
+            value={country}
+            onChange={onCountryChange}
+            placeholder="All countries"
+            allowClear
+          />
+        </div>
+        <Select
+          value={status || ALL_FILTER_VALUE}
+          onValueChange={(value) =>
+            onStatusChange(value === ALL_FILTER_VALUE ? "" : value)
+          }
+        >
+          <SelectTrigger className="sm:w-[9.5rem]" aria-label="Status">
+            <SelectValue placeholder="All statuses" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={ALL_FILTER_VALUE}>All statuses</SelectItem>
+            <SelectItem value={MASTER_STATUSES.ACTIVE}>
+              {MASTER_STATUS_LABELS.ACTIVE}
+            </SelectItem>
+            <SelectItem value={MASTER_STATUSES.INACTIVE}>
+              {MASTER_STATUS_LABELS.INACTIVE}
+            </SelectItem>
+          </SelectContent>
+        </Select>
+      </ToolbarGroup>
       <Button asChild>
         <Link to={addTo}>{addLabel}</Link>
       </Button>
-    </div>
+    </ToolbarControls>
   </PageActions>
 );

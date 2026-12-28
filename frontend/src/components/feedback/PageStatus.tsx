@@ -71,3 +71,17 @@ export const PageActions = ({ children, className }: PageActionsProps) => (
     {children}
   </div>
 );
+
+/** Filters and buttons beside a list search: stacked on phones, one row on wider screens. */
+export const ToolbarControls = ({ children }: { children: ReactNode }) => (
+  <div className="grid w-full gap-2 sm:ml-auto sm:flex sm:w-auto sm:flex-wrap sm:items-center sm:justify-end">
+    {children}
+  </div>
+);
+
+/** Two equal columns on phones; an odd last item takes the full width. */
+export const ToolbarGroup = ({ children }: { children: ReactNode }) => (
+  <div className="grid grid-cols-2 gap-2 empty:hidden sm:contents [&>:last-child:nth-child(odd)]:col-span-2">
+    {children}
+  </div>
+);

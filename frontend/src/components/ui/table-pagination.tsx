@@ -10,6 +10,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { RFQ_PAGE_SIZE_OPTIONS } from "@/constants/rfq";
+import { cn } from "@/lib/utils";
 
 type TablePaginationProps = {
   page: number;
@@ -145,7 +146,13 @@ export const TablePagination = ({
         </Button>
       </div>
 
-      <form className="flex items-center gap-2" onSubmit={onGotoSubmit}>
+      <form
+        className={cn(
+          "flex items-center gap-2",
+          totalPages === 1 && "max-sm:hidden",
+        )}
+        onSubmit={onGotoSubmit}
+      >
         <label className="text-sm text-muted-foreground" htmlFor="goto-page">
           Go to page
         </label>

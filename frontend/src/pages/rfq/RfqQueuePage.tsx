@@ -3,7 +3,11 @@ import { Link, useNavigate } from "react-router-dom";
 import { PanelRightOpen } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/auth/useAuth";
-import { PageActions } from "@/components/feedback/PageStatus";
+import {
+  PageActions,
+  ToolbarControls,
+  ToolbarGroup,
+} from "@/components/feedback/PageStatus";
 import { ListPage } from "@/components/layout/ListPage";
 import { RfqActivityDrawer } from "@/components/rfq/RfqActivityDrawer";
 import { RfqMailboxSettings } from "@/components/rfq/RfqMailboxSettings";
@@ -194,102 +198,106 @@ export const RfqQueuePage = ({ view }: RfqQueuePageProps) => {
       toolbar={
         <PageActions>
           <Input
-            className="min-w-[16rem] w-full max-w-md sm:w-[22rem] sm:flex-none"
+            className="w-full sm:w-[22rem] sm:flex-none"
             value={q}
             onChange={(event) => setQ(event.target.value)}
             placeholder="Search Internal ID, RFQ No., or DOC No."
           />
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-            <DateRangePicker
-              id="receivedDate"
-              from={dateFrom}
-              to={dateTo}
-              onChange={(range) => {
-                setDateFrom(range.from);
-                setDateTo(range.to);
-              }}
-              placeholder="Date"
-              className="w-[10.5rem] shrink-0"
-            />
-            <Select
-              value={status || ALL_FILTER_VALUE}
-              onValueChange={(value) =>
-                setStatus(value === ALL_FILTER_VALUE ? "" : value)
-              }
-            >
-              <SelectTrigger className="w-[13rem]" aria-label="Status">
-                <SelectValue placeholder="All statuses" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL_FILTER_VALUE}>All statuses</SelectItem>
-                {RFQ_STATUS_FILTERS.map((value) => (
-                  <SelectItem key={value} value={value}>
-                    {RFQ_STATUS_LABELS[value]}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            {showAssigneeFilter ? (
+          <ToolbarControls>
+            <ToolbarGroup>
+              <DateRangePicker
+                id="receivedDate"
+                from={dateFrom}
+                to={dateTo}
+                onChange={(range) => {
+                  setDateFrom(range.from);
+                  setDateTo(range.to);
+                }}
+                placeholder="Date"
+                className="sm:w-[10.5rem] sm:shrink-0"
+              />
               <Select
-                value={assignedUserId || ALL_FILTER_VALUE}
+                value={status || ALL_FILTER_VALUE}
                 onValueChange={(value) =>
-                  setAssignedUserId(value === ALL_FILTER_VALUE ? "" : value)
+                  setStatus(value === ALL_FILTER_VALUE ? "" : value)
                 }
               >
-                <SelectTrigger className="w-[11rem]" aria-label="Assigned user">
-                  <SelectValue placeholder="All" />
+                <SelectTrigger className="sm:w-[13rem]" aria-label="Status">
+                  <SelectValue placeholder="All statuses" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={ALL_FILTER_VALUE}>All</SelectItem>
-                  {users.map((user) => (
-                    <SelectItem key={user.id} value={String(user.id)}>
-                      {user.name}
+                  <SelectItem value={ALL_FILTER_VALUE}>All statuses</SelectItem>
+                  {RFQ_STATUS_FILTERS.map((value) => (
+                    <SelectItem key={value} value={value}>
+                      {RFQ_STATUS_LABELS[value]}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
-            ) : null}
-            {view === RFQ_QUEUE_VIEWS.UNASSIGNED ? (
-              <Button asChild>
-                <Link to={PATHS.RFQ_NEW}>Create RFQ</Link>
-              </Button>
-            ) : null}
-            {canAssign ? (
-              <Popover
-                open={assignOpen}
-                onOpenChange={(next) => {
-                  if (next && selectedIds.length === 0) {
-                    toast.error("Select at least one RFQ.");
-                    return;
+              {showAssigneeFilter ? (
+                <Select
+                  value={assignedUserId || ALL_FILTER_VALUE}
+                  onValueChange={(value) =>
+                    setAssignedUserId(value === ALL_FILTER_VALUE ? "" : value)
                   }
-                  setAssignOpen(next);
-                }}
-              >
-                <PopoverTrigger asChild>
-                  <Button type="button">Add Assignee</Button>
-                </PopoverTrigger>
-                <PopoverContent align="end" className="w-56 p-1">
-                  {users.length === 0 ? (
-                    <p className="px-2 py-3 text-sm text-muted-foreground">
-                      No users to assign.
-                    </p>
-                  ) : (
-                    users.map((user) => (
-                      <button
-                        key={user.id}
-                        type="button"
-                        className="flex w-full rounded-sm px-2 py-2 text-left text-sm hover:bg-accent"
-                        disabled={assigning}
-                        onClick={() => void assignSelected(user.id)}
-                      >
+                >
+                  <SelectTrigger className="sm:w-[11rem]" aria-label="Assigned user">
+                    <SelectValue placeholder="All users" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={ALL_FILTER_VALUE}>All users</SelectItem>
+                    {users.map((user) => (
+                      <SelectItem key={user.id} value={String(user.id)}>
                         {user.name}
-                      </button>
-                    ))
-                  )}
-                </PopoverContent>
-              </Popover>
-            ) : null}
-          </div>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : null}
+            </ToolbarGroup>
+            <ToolbarGroup>
+              {view === RFQ_QUEUE_VIEWS.UNASSIGNED ? (
+                <Button asChild>
+                  <Link to={PATHS.RFQ_NEW}>Create RFQ</Link>
+                </Button>
+              ) : null}
+              {canAssign ? (
+                <Popover
+                  open={assignOpen}
+                  onOpenChange={(next) => {
+                    if (next && selectedIds.length === 0) {
+                      toast.error("Select at least one RFQ.");
+                      return;
+                    }
+                    setAssignOpen(next);
+                  }}
+                >
+                  <PopoverTrigger asChild>
+                    <Button type="button">Add Assignee</Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="end" className="w-56 p-1">
+                    {users.length === 0 ? (
+                      <p className="px-2 py-3 text-sm text-muted-foreground">
+                        No users to assign.
+                      </p>
+                    ) : (
+                      users.map((user) => (
+                        <button
+                          key={user.id}
+                          type="button"
+                          className="flex w-full rounded-sm px-2 py-2 text-left text-sm hover:bg-accent"
+                          disabled={assigning}
+                          onClick={() => void assignSelected(user.id)}
+                        >
+                          {user.name}
+                        </button>
+                      ))
+                    )}
+                  </PopoverContent>
+                </Popover>
+              ) : null}
+            </ToolbarGroup>
+          </ToolbarControls>
         </PageActions>
       }
       page={page}
