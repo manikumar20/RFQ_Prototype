@@ -1,5 +1,4 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { createClaudeClient } from "../external/claudeClient.js";
 import { z } from "zod";
 import { env } from "../../config/env.js";
 import type {
@@ -7,12 +6,15 @@ import type {
   RfqLineItemInput,
 } from "../../types/rfq.js";
 import { withManufacturerOptions } from "./lineManufacturers.js";
+import { emptyTokenUsage, type ExtractionTokenUsage } from "./extractionTokens.js";
 import {
-  EXTRACTION_MODEL,
-  emptyTokenUsage,
-  type ExtractionTokenUsage,
-} from "./extractionTokens.js";
-import { CLAUDE_MAX_RETRIES, withClaudeSlot } from "./claudeLimiter.js";
+  parseSources,
+  SOURCES_PROMPT,
+  sourcesSchema,
+  type SourceRef,
+} from "./fieldEvidence.js";
+import { callModel } from "../ai/callModel.js";
+import { FIELD_LEVELS, listFieldCatalog } from "../../config/fieldCatalog.js";
 import type { TemplateField } from "../../types/templates.js";
 import {
   cleanExtraFields,
@@ -23,8 +25,11 @@ const MAX_PDF_BYTES = 20 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_TEXT_CHARS = 100_000;
 /** Whole documents stream back many items, so this call gets a longer timeout. */
-const CLAUDE_TIMEOUT_MS = 180_000;
-const MAX_OUTPUT_TOKENS = 24_000;
+const EXTRACTION_TIMEOUT_MS = 300_000;
+/** Room for the items, their sources and the model's thinking. */
+const MAX_OUTPUT_TOKENS = 32_000;
+const TOOL_NAME = "save_line_items";
+const PROMPT_VERSION = "2026-12-29.1";
 const PRODUCT_NAME_MAX_CHARS = 200;
 const TECH_SPEC_MAX_CHARS = 4000;
 
@@ -52,8 +57,12 @@ type ExtractedItem = {
   unitOfMeasure: string;
   currency: string;
   technicalSpecification: string;
+  sources: string[];
   extraFields?: unknown;
 };
+
+/** An item as read, with line references that code still has to look up. */
+export type ReadItem = { item: RfqLineItemInput; sources: SourceRef[] };
 
 const extractedItemSchema = z.object({
   customerItemNumber: fieldSchema.optional().default(""),
@@ -74,11 +83,24 @@ const extractedItemSchema = z.object({
   unitOfMeasure: fieldSchema.optional().default(""),
   currency: fieldSchema.optional().default(""),
   technicalSpecification: fieldSchema.optional().default(""),
+  sources: z.array(fieldSchema).optional().default([]),
   extraFields: z.unknown().optional(),
 });
 
+/**
+ * The list as a whole; each row is then checked with extractedItemSchema, so
+ * one bad row is counted and reported without losing the others.
+ */
+const toolInputSchema = z.object({ items: z.array(z.unknown()) });
+
+const DEFAULT_KEYS = listFieldCatalog(FIELD_LEVELS.LINE)
+  .filter((field) => field.isDefault)
+  .map((field) => field.key);
+
 const EXTRACT_TOOL: Anthropic.Tool = {
-  name: "save_line_items",
+  name: TOOL_NAME,
+  // Items arrive while they are written; callModel validates the result.
+  eager_input_streaming: true,
   description:
     "Save every requested RFQ line item extracted from the attached document.",
   input_schema: {
@@ -157,6 +179,7 @@ const EXTRACT_TOOL: Anthropic.Tool = {
               description:
                 "Notes, classification, PO text, size, or spec on this line. Not a separate line.",
             },
+            sources: sourcesSchema(DEFAULT_KEYS),
           },
           required: [
             "customerItemNumber",
@@ -169,6 +192,7 @@ const EXTRACT_TOOL: Anthropic.Tool = {
             "unitOfMeasure",
             "currency",
             "technicalSpecification",
+            "sources",
           ],
         },
       },
@@ -200,6 +224,10 @@ const extractToolFor = (extraFields: TemplateField[]): Anthropic.Tool => {
             ...base.items,
             properties: {
               ...base.items.properties,
+              sources: sourcesSchema([
+                ...DEFAULT_KEYS,
+                ...extraFields.map((field) => field.key),
+              ]),
               extraFields: {
                 type: "object",
                 additionalProperties: false,
@@ -326,27 +354,22 @@ const takeCompleteJsonObjects = (source: string): unknown[] => {
   return objects;
 };
 
-const parseToolItems = (
-  input: unknown,
+const parseRows = (
+  rows: unknown[],
   extraDefs: TemplateField[],
-): RfqLineItemInput[] => {
-  const rows = Array.isArray(input)
-    ? input
-    : input && !Array.isArray(input) && input instanceof Object
-      ? Array.isArray((input as { items?: unknown }).items)
-        ? (input as { items: unknown[] }).items
-        : Array.isArray((input as { lineItems?: unknown }).lineItems)
-          ? (input as { lineItems: unknown[] }).lineItems
-          : []
-      : [];
-
-  return rows.flatMap((row) => {
+): { items: ReadItem[]; rejected: number } => {
+  let rejected = 0;
+  const items = rows.flatMap((row) => {
     const parsed = extractedItemSchema.safeParse(row);
-    if (!parsed.success) return [];
+    if (!parsed.success) {
+      rejected += 1;
+      return [];
+    }
     const item = toLineItem(parsed.data, extraDefs);
     if (!hasExtractedIdentity(item)) return [];
-    return [item];
+    return [{ item, sources: parseSources(parsed.data.sources) }];
   });
+  return { items, rejected };
 };
 
 const hasExtractedIdentity = (item: RfqLineItemInput) =>
@@ -456,6 +479,8 @@ const userContent = (
         : []),
       "Keep every buy line that has a description, manufacturer, or part number.",
       "Never output placeholders such as UNKNOWN, N/A, None, or null.",
+      SOURCES_PROMPT,
+      `Answer only by calling ${TOOL_NAME}, once.`,
       "Put items in file order. Keep every object compact and emit every buy line in this part. A numbered row with a material number, quantity, and unit is its own buy line even when a long specification follows it.",
     ].join(" "),
   });
@@ -468,18 +493,17 @@ export const extractLineItemsWithClaude = async (input: {
   originalName: string;
   ext: string;
   officeText: string;
-  onBatch?: (items: RfqLineItemInput[]) => Promise<void>;
+  onBatch: (items: ReadItem[]) => Promise<void>;
   /** The template's optional fields; empty for the Default template. */
   extraFields?: TemplateField[];
+  rfqId: number | null;
 }): Promise<{
   items: RfqLineItemInput[];
-  stopReason: string;
+  /** Rows the model wrote in a shape that failed validation. */
+  rejected: number;
+  truncated: boolean;
   usage: ExtractionTokenUsage;
 }> => {
-  if (!env.anthropicApiKey) {
-    return { items: [], stopReason: "", usage: emptyTokenUsage() };
-  }
-
   const extraDefs = (input.extraFields ?? []).filter((field) => !field.isDefault);
   const content = userContent(
     input.buffer,
@@ -491,80 +515,69 @@ export const extractLineItemsWithClaude = async (input: {
   const hasFile = content.some(
     (block) => block.type === "document" || block.type === "image",
   );
-  if (!hasFile) return { items: [], stopReason: "", usage: emptyTokenUsage() };
-
-  const client = createClaudeClient({ timeout: CLAUDE_TIMEOUT_MS,
-    maxRetries: CLAUDE_MAX_RETRIES,
-  });
+  if (!hasFile) {
+    return {
+      items: [],
+      rejected: 0,
+      truncated: false,
+      usage: emptyTokenUsage(),
+    };
+  }
 
   try {
     const persisted = new Map<string, string>();
-    let jsonAcc = "";
     let persistQueue: Promise<void> = Promise.resolve();
-    const emitItems = (all: RfqLineItemInput[], readyOnly: boolean) => {
-      const rows = all.flatMap((item, index) => {
-        if (readyOnly && !isReadyItem(item)) return [];
-        if (!hasExtractedIdentity(item)) return [];
+    const emitItems = (all: ReadItem[], readyOnly: boolean) => {
+      const rows = all.filter(({ item }, index) => {
+        if (readyOnly && !isReadyItem(item)) return false;
         const key = itemPersistKey(item, index);
         const signature = itemPersistSig(item);
-        if (persisted.get(key) === signature) return [];
+        if (persisted.get(key) === signature) return false;
         persisted.set(key, signature);
-        return [item];
+        return true;
       });
-      if (!rows.length || !input.onBatch) return;
-      persistQueue = persistQueue
-        .then(() => input.onBatch?.(rows))
-        .then(() => undefined)
-        .catch((error) => {
-          console.error("Failed to persist extracted line items.", error);
-        });
+      if (!rows.length) return;
+      persistQueue = persistQueue.then(() => input.onBatch(rows));
+      // The failure is thrown where the queue is awaited below.
+      persistQueue.catch(() => undefined);
     };
 
-    const response = await withClaudeSlot(async () => {
-      const stream = client.messages.stream({
-        model: EXTRACTION_MODEL,
-        max_tokens: MAX_OUTPUT_TOKENS,
-        temperature: 0,
-        system:
-          "You are an RFQ line-item extractor. Inspect the file and keep only rows that request a material, spare, or service. Write one compact buy line (description, quantity, unit, currency, manufacturers) then the next, until every buy line in this part is written. Do not paste long specifications. Do not write item-number-only objects. Map whatever labels this file uses. Do not invent values. Manufacturer is the company name only. Skip questions, instructions, attachments, and commercial terms.",
-        tools: [extractToolFor(extraDefs)],
-        tool_choice: { type: "tool", name: "save_line_items" },
-        messages: [{ role: "user", content }],
-      });
-      for await (const event of stream) {
-        if (event.type !== "content_block_delta") continue;
-        if (event.delta.type !== "input_json_delta") continue;
-        jsonAcc += event.delta.partial_json;
-        emitItems(
-          parseToolItems(takeCompleteJsonObjects(jsonAcc), extraDefs),
-          true,
-        );
-      }
-      return stream.finalMessage();
+    let received = "";
+    const { data, truncated, usage } = await callModel({
+      purpose: "line_items",
+      promptVersion: PROMPT_VERSION,
+      model: env.anthropicModel,
+      maxTokens: MAX_OUTPUT_TOKENS,
+      effort: "low",
+      timeoutMs: EXTRACTION_TIMEOUT_MS,
+      system:
+        "You are an RFQ line-item extractor. Inspect the file and keep only rows that request a material, spare, or service. Write one compact buy line (description, quantity, unit, currency, manufacturers) then the next, until every buy line in this part is written. Do not paste long specifications. Do not write item-number-only objects. Map whatever labels this file uses. Do not invent values. Manufacturer is the company name only. Skip questions, instructions, attachments, and commercial terms.",
+      content,
+      output: { tool: extractToolFor(extraDefs), schema: toolInputSchema },
+      rfqId: input.rfqId,
+      acceptTruncated: true,
+      onToolJson: (json) => {
+        received = json;
+        emitItems(parseRows(takeCompleteJsonObjects(json), extraDefs).items, true);
+      },
     });
-    await persistQueue;
-
-    const toolBlock = response.content.find(
-      (block) => block.type === "tool_use" && block.name === "save_line_items",
+    // The last row of a cut-off reply may hold half a value ("1" of "100"),
+    // so only rows that were written to the end count.
+    const { items, rejected } = parseRows(
+      truncated ? takeCompleteJsonObjects(received) : (data?.items ?? []),
+      extraDefs,
     );
-    const items =
-      toolBlock && toolBlock.type === "tool_use"
-        ? parseToolItems(toolBlock.input, extraDefs)
-        : [];
     emitItems(items, false);
     await persistQueue;
-    const counted = response.usage as {
-      input_tokens?: number;
-      output_tokens?: number;
-    };
-    const usage = {
-      inputTokens: counted?.input_tokens ?? 0,
-      outputTokens: counted?.output_tokens ?? 0,
-    };
     console.info(
-      `AI extracted ${items.length} line item(s) from ${input.originalName} (${response.stop_reason ?? "done"}, in ${usage.inputTokens}, out ${usage.outputTokens}).`,
+      `AI extracted ${items.length} line item(s) from ${input.originalName} (${truncated ? "cut off" : "done"}, in ${usage.inputTokens}, out ${usage.outputTokens}).`,
     );
-    return { items, stopReason: response.stop_reason ?? "", usage };
+    return {
+      items: items.map((row) => row.item),
+      rejected,
+      truncated,
+      usage,
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : "unknown error";
     console.error(

@@ -1,18 +1,17 @@
-import { Loader2 } from "lucide-react";
 import {
   ENQUIRY_STATUSES,
   LINE_FIELD_LABELS,
-  ENQUIRY_STATUS_LABELS,
   PRODUCT_MATCH_STATUSES,
   SUPPLIER_MATCH_STATUSES,
 } from "@/constants/rfq";
-import { StatusBadge } from "@/components/rfq/RfqPrimitives";
+import { EnquiryStatusRow } from "@/components/rfq/EnquiryStatusRow";
+import { ReplyFiles } from "@/components/rfq/ReplyFiles";
 import { CommaListCell, OverflowCell } from "@/components/table/OverflowText";
-import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toDateTimeDisplay } from "@/lib/dates";
 import { displayValue } from "@/lib/format";
 import { selectedCatalogLabel, type DraftLine } from "@/lib/rfqDraft";
+import type { EnquiryState } from "@/types/approvals";
 import type { SupplierEnquiry } from "@/types/rfq";
 
 /** Reply text shown when there is no AI summary. */
@@ -182,11 +181,14 @@ export const EnquiryPacksPanel = ({
   enquiries,
   lines,
   query = "",
-  resendingId,
+  states,
   onSetItems,
-  onResend,
+  onEditTerms,
+  onChanged,
 }: {
   enquiries: SupplierEnquiry[];
+  /** Version, approval and delivery of each enquiry. */
+  states: EnquiryState[];
   lines: DraftLine[];
   /**
    * Lower-cased search. A pack shows when its supplier matches (all rows) or
@@ -194,21 +196,20 @@ export const EnquiryPacksPanel = ({
    * checkbox still cover the whole pack.
    */
   query?: string;
-  resendingId: number | null;
   /** Ticks (selected) or unticks lines for one supplier; boxes change at once. */
   onSetItems: (
     supplierId: number,
     lineKeys: string[],
     selected: boolean,
   ) => void;
-  onResend: (enquiryId: number) => void;
+  onEditTerms: (enquiryId: number) => void;
+  onChanged: () => void;
 }) => {
   const cards = buildCards(enquiries, lines);
   if (cards.length === 0) {
     return (
       <p className="text-sm text-muted-foreground">
-        No enquiry packs yet. Select suppliers first, then create or send packs
-        from here.
+        No enquiries yet. Prepare them once the shortlist is approved.
       </p>
     );
   }
@@ -230,6 +231,7 @@ export const EnquiryPacksPanel = ({
     <div className="space-y-3">
       {shown.map(({ card, visibleRows }) => {
         const { enquiry } = card;
+        const state = states.find((row) => row.enquiryId === enquiry?.id);
         const editable = !enquiry || enquiry.status === ENQUIRY_STATUSES.DRAFT;
         const includedCount = card.rows.filter((row) => row.included).length;
         const excludedCount = card.rows.length - includedCount;
@@ -266,28 +268,14 @@ export const EnquiryPacksPanel = ({
                   {enquiry?.toEmail ? ` · ${enquiry.toEmail}` : ""}
                 </span>
               </div>
-              <div className="flex items-center gap-2">
-                {enquiry?.status === ENQUIRY_STATUSES.SENT ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={resendingId === enquiry.id}
-                    onClick={() => onResend(enquiry.id)}
-                  >
-                    {resendingId === enquiry.id ? (
-                      <Loader2 className="animate-spin" />
-                    ) : null}
-                    Resend
-                  </Button>
-                ) : null}
-                {enquiry ? (
-                  <StatusBadge status={enquiry.status}>
-                    {ENQUIRY_STATUS_LABELS[enquiry.status] ?? enquiry.status}
-                  </StatusBadge>
-                ) : null}
-              </div>
             </div>
+            {state ? (
+              <EnquiryStatusRow
+                enquiry={state}
+                onEditTerms={() => onEditTerms(state.enquiryId)}
+                onChanged={onChanged}
+              />
+            ) : null}
             <table className="w-full table-fixed text-sm">
               <colgroup>
                 {editable ? <col className="w-10" /> : null}
@@ -387,6 +375,16 @@ export const EnquiryPacksPanel = ({
                   >
                     <p className="text-sm font-medium">
                       {displayValue(reply.fromEmail)}
+                      {reply.isLate ? (
+                        <span className="ml-2 text-xs text-destructive">
+                          After the deadline
+                        </span>
+                      ) : null}
+                      {reply.supersededBy ? (
+                        <span className="ml-2 text-xs text-muted-foreground">
+                          Replaced by a later reply
+                        </span>
+                      ) : null}
                     </p>
                     <p className="text-xs text-muted-foreground">
                       {reply.subject}
@@ -402,6 +400,7 @@ export const EnquiryPacksPanel = ({
                           "No message text."}
                       </p>
                     )}
+                    <ReplyFiles files={reply.attachments} />
                   </div>
                 ))}
               </div>

@@ -16,7 +16,29 @@ import type {
   SupplierInput,
 } from "../../types/masters.js";
 import { AppError, HTTP_STATUS } from "../../utils/errors/index.js";
-import { isInUseError, PG_ERROR_CODES } from "../../db/_shared/index.js";
+import {
+  isInUseError,
+  PG_ERROR_CODES,
+  withTransaction,
+} from "../../db/_shared/index.js";
+import { recordAudit } from "../../db/audit/auditDb.js";
+import { listCertificateFiles } from "../../db/suppliers/complianceDb.js";
+import { AUDIT_ACTIONS, AUDIT_ENTITIES, type AuditAction } from "../../types/audit.js";
+import { storedFilePath, unlinkStoredFile } from "../rfq/documentFiles.js";
+
+const auditSupplier = (
+  supplierId: number,
+  action: AuditAction,
+  userId: number,
+  data: Record<string, unknown>,
+) =>
+  recordAudit({
+    actorId: userId,
+    action,
+    entityType: AUDIT_ENTITIES.SUPPLIER,
+    entityId: supplierId,
+    data,
+  });
 
 const uniqueNameConflict = (error: unknown) => {
   if (!(error instanceof Error) || !("code" in error)) return undefined;
@@ -59,10 +81,16 @@ export const getSupplier = async (supplierId: number) => {
   return supplier;
 };
 
-export const createSupplier = async (input: SupplierInput) => {
+export const createSupplier = async (input: SupplierInput, userId: number) => {
   const normalized = await normalizeInput(input);
   try {
-    return await insertSupplier(normalized);
+    return await withTransaction(async () => {
+      const supplier = await insertSupplier(normalized);
+      await auditSupplier(supplier.id, AUDIT_ACTIONS.SUPPLIER_CREATED, userId, {
+        after: supplier,
+      });
+      return supplier;
+    });
   } catch (error) {
     const conflict = uniqueNameConflict(error);
     if (conflict) throw conflict;
@@ -73,16 +101,24 @@ export const createSupplier = async (input: SupplierInput) => {
 export const saveSupplier = async (
   supplierId: number,
   input: SupplierInput,
+  userId: number,
 ) => {
   const normalized = await normalizeInput(input);
   try {
-    const updated = await updateSupplierRow(supplierId, normalized);
-    if (!updated) {
-      throw AppError(HTTP_STATUS.NOT_FOUND, "Supplier not found.", {
-        code: "SUPPLIER_NOT_FOUND",
+    return await withTransaction(async () => {
+      const before = await getSupplier(supplierId);
+      const updated = await updateSupplierRow(supplierId, normalized);
+      if (!updated) {
+        throw AppError(HTTP_STATUS.NOT_FOUND, "Supplier not found.", {
+          code: "SUPPLIER_NOT_FOUND",
+        });
+      }
+      await auditSupplier(supplierId, AUDIT_ACTIONS.SUPPLIER_UPDATED, userId, {
+        before,
+        after: updated,
       });
-    }
-    return updated;
+      return updated;
+    });
   } catch (error) {
     const conflict = uniqueNameConflict(error);
     if (conflict) throw conflict;
@@ -90,14 +126,17 @@ export const saveSupplier = async (
   }
 };
 
-export const removeSupplier = async (supplierId: number) => {
+export const removeSupplier = async (supplierId: number, userId: number) => {
   try {
-    const deleted = await deleteSupplierRow(supplierId);
-    if (!deleted) {
-      throw AppError(HTTP_STATUS.NOT_FOUND, "Supplier not found.", {
-        code: "SUPPLIER_NOT_FOUND",
+    const files = await listCertificateFiles(supplierId);
+    await withTransaction(async () => {
+      const before = await getSupplier(supplierId);
+      await deleteSupplierRow(supplierId);
+      await auditSupplier(supplierId, AUDIT_ACTIONS.SUPPLIER_DELETED, userId, {
+        before,
       });
-    }
+    });
+    await Promise.all(files.map((name) => unlinkStoredFile(storedFilePath(name))));
   } catch (error) {
     if (error instanceof Error && error.name === "AppError") throw error;
     if (!(error instanceof Error) || !("code" in error)) throw error;
@@ -124,6 +163,7 @@ export const getSupplierCapabilities = async (
 export const saveSupplierCapabilities = async (
   supplierId: number,
   input: SupplierCapabilitiesInput,
+  userId: number,
 ): Promise<SupplierCapabilities> => {
   await getSupplier(supplierId);
   for (const maker of input.manufacturers) {
@@ -135,6 +175,14 @@ export const saveSupplierCapabilities = async (
       );
     }
   }
-  await replaceSupplierCapabilities(supplierId, input);
+  await withTransaction(async () => {
+    await replaceSupplierCapabilities(supplierId, input);
+    await auditSupplier(
+      supplierId,
+      AUDIT_ACTIONS.SUPPLIER_CAPABILITIES_UPDATED,
+      userId,
+      input,
+    );
+  });
   return findSupplierCapabilities(supplierId);
 };

@@ -13,9 +13,12 @@ import {
 } from "@/components/ui/select";
 import {
   MASTER_STATUSES,
+  SUPPLIER_APPROVAL_LABELS,
+  SUPPLIER_APPROVAL_STATUSES,
   SUPPLIER_TYPE_LABELS,
   SUPPLIER_TYPES,
   type MasterStatus,
+  type SupplierApprovalStatus,
   type SupplierType,
 } from "@/constants/rfq";
 import type { Manufacturer, SupplierInput } from "@/types/rfq";
@@ -30,6 +33,7 @@ export const emptySupplier = (): SupplierInput => ({
   website: "",
   email: "",
   status: MASTER_STATUSES.ACTIVE,
+  approvalStatus: SUPPLIER_APPROVAL_STATUSES.PROVISIONAL,
 });
 
 const typeFromValue = (value: string): SupplierType =>
@@ -41,7 +45,7 @@ type SupplierFormFieldsProps = {
   form: SupplierInput;
   setForm: Dispatch<SetStateAction<SupplierInput>>;
   manufacturers: Manufacturer[];
-  /** Hidden where a new supplier must be active (e.g. added from an RFQ). */
+  /** Hidden where a new supplier must be active and provisional (e.g. added from an RFQ). */
   showStatus?: boolean;
   /** Keeps field ids unique when several forms are on one page. */
   idPrefix?: string;
@@ -128,6 +132,32 @@ export const SupplierFormFields = ({
           }
         />
       </Field>
+      {showStatus ? (
+        <Field id={id("approvalStatus")} label="Approval">
+          <Select
+            value={form.approvalStatus}
+            onValueChange={(value) =>
+              setForm((current) => ({
+                ...current,
+                approvalStatus: value as SupplierApprovalStatus,
+              }))
+            }
+          >
+            <SelectTrigger id={id("approvalStatus")}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {Object.entries(SUPPLIER_APPROVAL_LABELS).map(
+                ([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ),
+              )}
+            </SelectContent>
+          </Select>
+        </Field>
+      ) : null}
       {showStatus ? (
         <Field id={id("status")} label="Status">
           <MasterStatusSelect

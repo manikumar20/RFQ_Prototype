@@ -19,7 +19,11 @@ import {
   SupplierListPage,
 } from "@/pages/masters/SupplierPages";
 import { UserFormPage, UserListPage } from "@/pages/masters/UserPages";
+import { ApprovalsPage } from "@/pages/approvals/ApprovalsPage";
+import { DashboardPage } from "@/pages/dashboard/DashboardPage";
 import { ProfilePage } from "@/pages/profile/ProfilePage";
+import { ExchangeRatesPage } from "@/pages/rates/ExchangeRatesPage";
+import { ReplyTriagePage } from "@/pages/replies/ReplyTriagePage";
 import { RfqCreatePage } from "@/pages/rfq/RfqCreatePage";
 import { RfqDetailPage } from "@/pages/rfq/RfqDetailPage";
 import { RfqQueuePage } from "@/pages/rfq/RfqQueuePage";
@@ -43,7 +47,7 @@ const AppRoutes = () => (
     <Route element={<AuthGuard />}>
       <Route element={<AppLayout />}>
         <Route path={PATHS.HOME} element={<HomeRedirect />} />
-        <Route path={PATHS.DASHBOARD} element={<HomeRedirect />} />
+        <Route path={PATHS.DASHBOARD} element={<DashboardPage />} />
         <Route element={<RoleGuard roles={USER_ONLY_ROLES} />}>
           <Route
             path={PATHS.RFQ_MINE}
@@ -79,6 +83,7 @@ const AppRoutes = () => (
           <Route path={PATHS.PRODUCTS} element={<ProductListPage />} />
           <Route path={PATHS.PRODUCT_NEW} element={<ProductFormPage />} />
           <Route path={PATHS.PRODUCT_DETAIL} element={<ProductFormPage />} />
+          <Route path={PATHS.EXCHANGE_RATES} element={<ExchangeRatesPage />} />
           <Route path={PATHS.TEMPLATES} element={<TemplateListPage />} />
           <Route path={PATHS.TEMPLATE_NEW} element={<TemplateFormPage />} />
           <Route path={PATHS.TEMPLATE_DETAIL} element={<TemplateFormPage />} />
@@ -91,6 +96,8 @@ const AppRoutes = () => (
         </Route>
 
         <Route path={PATHS.RFQ_DETAIL} element={<RfqDetailPage />} />
+        <Route path={PATHS.APPROVALS} element={<ApprovalsPage />} />
+        <Route path={PATHS.REPLIES} element={<ReplyTriagePage />} />
         <Route path={PATHS.PROFILE} element={<ProfilePage />} />
       </Route>
     </Route>

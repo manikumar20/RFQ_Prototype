@@ -1,97 +1,49 @@
 import { env } from "../../config/env.js";
-import {
-  insertEnquiryReply,
-  listMicrosoftAccounts,
-  listSentEnquiriesForUser,
-  updateLastInboxSync,
-} from "../../db/mail/mailDb.js";
-import { findSupplierById } from "../../db/suppliers/supplierDb.js";
-import { listEnquiriesForRfq } from "../../db/rfq/supplierMatchDb.js";
+import { listMicrosoftAccounts, updateLastInboxSync } from "../../db/mail/mailDb.js";
+import { listReplyTargets } from "../../db/mail/replyDb.js";
 import { accessTokenForUser } from "./mailService.js";
-import { summarizeSupplierReply } from "./enquiryReplyAi.js";
-import { graphListInbox, toInboxMessage } from "./microsoftGraph.js";
+import { graphListInbox, graphMessageFiles, toInboxMessage } from "./microsoftGraph.js";
+import { takeInMessage } from "./replyService.js";
 
-// Re-read a minute before the last sync; mail can land late.
-const SYNC_OVERLAP_MS = 60_000;
+// Re-read a little before the last sync; mail can land late.
+const SYNC_OVERLAP_MS = 10 * 60_000;
 
 const sameAddress = (left: string, right: string) =>
   left.trim().toLowerCase() === right.trim().toLowerCase();
 
-const enquiryIdsIn = (text: string) =>
-  [...text.matchAll(/#E(\d+)\b/gi)].flatMap((match) => {
-    const id = Number(match[1]);
-    return Number.isInteger(id) && id > 0 ? [id] : [];
-  });
-
-const rfqIdsIn = (text: string) =>
-  [...text.matchAll(/\bRFQ-\d+\b/gi)].map((match) => match[0].toUpperCase());
-
-export const ingestInboxForUser = async (userId: number) => {
+/** Reads new mail of one user and stores every possible supplier reply. */
+export const ingestInboxForUser = async (userId: number): Promise<number> => {
   const account = await accessTokenForUser(userId);
-  const sent = await listSentEnquiriesForUser(userId);
-  if (!sent.length) {
-    await updateLastInboxSync(userId, new Date().toISOString());
+  const startedAt = new Date().toISOString();
+  // Before anything was sent there is nothing to reply to, so nothing is read.
+  if (!(await listReplyTargets(userId)).length) {
+    await updateLastInboxSync(userId, startedAt);
     return 0;
   }
-  const since = account.lastInboxSyncAt
-    ? new Date(Date.parse(account.lastInboxSyncAt) - SYNC_OVERLAP_MS).toISOString()
-    : null;
-  const messages = await graphListInbox(account.accessToken, since);
+  const since = new Date(
+    Date.parse(account.lastInboxSyncAt ?? account.connectedAt) - SYNC_OVERLAP_MS,
+  ).toISOString();
+  const { messages, complete } = await graphListInbox(account.accessToken, since);
   let stored = 0;
-
+  /** Everything before this moment is dealt with. */
+  let syncedTo = complete ? startedAt : (messages.at(-1)?.receivedDateTime ?? since);
+  let failed = false;
   for (const raw of messages) {
     const message = toInboxMessage(raw);
-    if (!message) continue;
-    if (sameAddress(message.fromEmail, account.email)) continue;
-
-    const trackedText = `${message.subject}\n${message.bodyText}`;
-    const enquiryIds = enquiryIdsIn(trackedText);
-    const rfqTokens = rfqIdsIn(trackedText);
-    const fromSupplier = sent.filter(
-      (enquiry) =>
-        enquiry.toEmail && sameAddress(enquiry.toEmail, message.fromEmail),
-    );
-    const byEnquiryId = fromSupplier.filter((enquiry) =>
-      enquiryIds.includes(enquiry.id),
-    );
-    const matches = byEnquiryId.length
-      ? byEnquiryId
-      : fromSupplier.filter((enquiry) =>
-          rfqTokens.includes(enquiry.internalId.toUpperCase()),
-        );
-    if (!matches.length) continue;
-
-    for (const match of matches) {
-      const packs = await listEnquiriesForRfq(match.rfqId);
-      const enquiry = packs.find((pack) => pack.id === match.id);
-      const supplier = enquiry
-        ? await findSupplierById(enquiry.supplierId)
-        : undefined;
-      let summary = "";
-      try {
-        summary = await summarizeSupplierReply({
-          supplierName: supplier?.name || enquiry?.supplierName || "",
-          subject: message.subject,
-          bodyText: message.bodyText,
-        });
-      } catch (error) {
-        console.error("Supplier reply summary failed.", error);
-      }
-
-      const inserted = await insertEnquiryReply({
-        enquiryId: match.id,
-        graphMessageId: message.id,
-        fromEmail: message.fromEmail,
-        subject: message.subject,
-        bodyText: message.bodyText,
-        aiSummary: summary,
-        receivedAt: message.receivedAt,
-      });
-      if (inserted) stored += 1;
+    if (!message || sameAddress(message.fromEmail, account.email)) continue;
+    try {
+      const saved = await takeInMessage(userId, message, () =>
+        graphMessageFiles(account.accessToken, message.id),
+      );
+      if (saved) stored += 1;
+    } catch (error) {
+      console.error(`Supplier reply ${message.id} could not be stored.`, error);
+      // The next check starts here again; stored messages are not repeated.
+      if (!failed) syncedTo = message.receivedAt ?? since;
+      failed = true;
     }
   }
-
-  await updateLastInboxSync(userId, new Date().toISOString());
+  await updateLastInboxSync(userId, syncedTo);
   return stored;
 };
 
@@ -118,14 +70,19 @@ export const startMailPoller = () => {
   console.info(
     `Microsoft inbox poller scheduled every ${Math.round(env.mailPollMs / 1000)}s.`,
   );
-  const timer = setInterval(() => {
-    void ingestAllInboxes().catch((error) => {
-      console.error("Inbox poller failed.", error);
-    });
-  }, env.mailPollMs);
+  // A slow check must not overlap the next one.
+  let running = false;
+  const tick = () => {
+    if (running) return;
+    running = true;
+    void ingestAllInboxes()
+      .catch((error) => console.error("Inbox poller failed.", error))
+      .finally(() => {
+        running = false;
+      });
+  };
+  const timer = setInterval(tick, env.mailPollMs);
   timer.unref();
-  void ingestAllInboxes().catch((error) => {
-    console.error("Inbox poller failed.", error);
-  });
+  tick();
   return () => clearInterval(timer);
 };

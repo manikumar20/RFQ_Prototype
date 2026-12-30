@@ -75,7 +75,48 @@ export type ProductInput = {
   supplierIds: number[];
 };
 
+export const SUPPLIER_APPROVAL_STATUSES = {
+  APPROVED: "APPROVED",
+  /** Not reviewed yet. */
+  PROVISIONAL: "PROVISIONAL",
+  BLOCKED: "BLOCKED",
+} as const;
+export type SupplierApprovalStatus =
+  (typeof SUPPLIER_APPROVAL_STATUSES)[keyof typeof SUPPLIER_APPROVAL_STATUSES];
+
+export type SupplierCertificateInput = {
+  type: string;
+  number: string;
+  issuer: string;
+  /** Null when unknown. */
+  validFrom: string | null;
+  expiryDate: string | null;
+};
+
+export type SupplierCertificate = SupplierCertificateInput & {
+  id: number;
+  supplierId: number;
+  documentName: string;
+};
+
+/** Something the supplier cannot supply. */
+export type SupplierRestrictionInput = {
+  type: "CATEGORY" | "REGION";
+  value: string;
+  reason: string;
+};
+
+export type SupplierRestriction = SupplierRestrictionInput & { id: number };
+
+export type CertificateImportReport = {
+  created: number;
+  updated: number;
+  /** `line` is the line in the file, counting the heading as 1. */
+  errors: { line: number; message: string }[];
+};
+
 export type Supplier = {
+  approvalStatus: SupplierApprovalStatus;
   id: number;
   name: string;
   supplierType: SupplierType;
@@ -90,6 +131,8 @@ export type Supplier = {
 };
 
 export type SupplierInput = {
+  /** Left out: provisional for a new supplier, unchanged for an existing one. */
+  approvalStatus?: SupplierApprovalStatus;
   name: string;
   supplierType: SupplierType;
   country: string;

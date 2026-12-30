@@ -1,10 +1,16 @@
 import type { UserRole } from "@/constants/roles";
 import type {
+  EnquiryTerms,
+  EnquiryVersionStatus,
+  ReplyAttachment,
+} from "@/types/approvals";
+import type {
   DocumentExtractionStatus,
   EnquiryStatus,
   LineItemInactiveReason,
   LineItemStatus,
   MasterStatus,
+  SupplierApprovalStatus,
   ProductMatchingJobStatus,
   ProductMatchMethod,
   ProductMatchStatus,
@@ -116,6 +122,11 @@ export type EnquiryReply = {
   bodyText: string;
   aiSummary: string;
   receivedAt: string | null;
+  /** Arrived after the deadline the supplier was given. */
+  isLate: boolean;
+  /** The newer reply that replaces this one. */
+  supersededBy: number | null;
+  attachments: ReplyAttachment[];
 };
 
 export type SupplierEnquiry = {
@@ -164,7 +175,24 @@ export type RfqLineItem = {
 
 export type { LineItemInactiveReason };
 
+/** An unchangeable record of what the RFQ was created from. */
+export type RfqSourceSnapshot = {
+  id: number;
+  relation: "ORIGINAL" | "FOLLOW_UP";
+  source: RfqSource;
+  subject: string;
+  fromAddress: string;
+  attachments: { name: string; saved: boolean; note: string }[];
+  hasRawFile: boolean;
+  receivedAt: string | null;
+};
+
 export type RfqDocument = {
+  /** 2 or more when a file with the same name was added again. */
+  version?: number;
+  /** Why the document could not be read. */
+  extractionError?: string;
+  extractionWarnings?: string[];
   id: number;
   rfqId: number;
   fileName: string;
@@ -199,6 +227,7 @@ export type RfqActivityEvent = {
 export type RfqDetail = Rfq & {
   lineItems: RfqLineItem[];
   documents: RfqDocument[];
+  sources?: RfqSourceSnapshot[];
   enquiries?: SupplierEnquiry[];
   statusHistory?: RfqStatusEvent[];
   activityLog?: RfqActivityEvent[];
@@ -252,9 +281,38 @@ export type Supplier = {
   website: string;
   email: string;
   status: MasterStatus;
+  approvalStatus: SupplierApprovalStatus;
+};
+
+export type SupplierCertificateInput = {
+  type: string;
+  number: string;
+  issuer: string;
+  /** Null when not known. */
+  validFrom: string | null;
+  expiryDate: string | null;
+};
+
+export type SupplierCertificate = SupplierCertificateInput & {
+  id: number;
+  documentName: string;
+};
+
+/** Something the supplier cannot supply. */
+export type SupplierRestriction = {
+  type: "CATEGORY" | "REGION";
+  value: string;
+  reason: string;
+};
+
+export type CertificateImportReport = {
+  created: number;
+  updated: number;
+  errors: { line: number; message: string }[];
 };
 
 export type SupplierInput = {
+  approvalStatus: SupplierApprovalStatus;
   name: string;
   supplierType: SupplierType;
   country: string;
@@ -303,9 +361,16 @@ export type SupplierCapabilitiesInput = {
   categories: string[];
 };
 
-/** One supplier enquiry as it will be (or was) emailed. */
+/** One version of a supplier enquiry, as it will be (or was) emailed. */
 export type EnquiryPreview = {
   enquiryId: number;
+  versionId: number;
+  version: number;
+  versionStatus: EnquiryVersionStatus;
+  toEmail: string;
+  subject: string;
+  deadline: string | null;
+  terms: EnquiryTerms;
   supplierId: number;
   supplierName: string;
   status: EnquiryStatus;

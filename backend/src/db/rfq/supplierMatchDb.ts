@@ -1,6 +1,6 @@
 import { getPool } from "../../db/_shared/index.js";
 import { MASTER_STATUSES } from "../../types/masters.js";
-import { listRepliesForRfq } from "../mail/mailDb.js";
+import { listRepliesForRfq } from "../mail/replyDb.js";
 import {
   ENQUIRY_STATUSES,
   SUPPLIER_MATCH_METHODS,
@@ -395,82 +395,36 @@ export const listEnquiriesForRfq = async (
   return [...byId.values()];
 };
 
-export const replaceDraftEnquiries = async (
+/** Finds or adds the supplier's enquiry on this RFQ and sets its lines. */
+export const saveEnquiryItems = async (
   rfqId: number,
-  packs: {
-    supplierId: number;
-    items: {
-      lineItemId: number;
-      productId: number | null;
-      quantity: string;
-      unitOfMeasure: string;
-    }[];
-  }[],
-): Promise<SupplierEnquiry[]> => {
-  await pool.query(
+  supplierId: number,
+  items: SupplierEnquiryItem[],
+): Promise<number> => {
+  const { rows } = await pool.query<{ id: number }>(
     `
-      DELETE FROM rfq_supplier_enquiries
-      WHERE rfq_id = $1
-        AND status = '${ENQUIRY_STATUSES.DRAFT}'
+      INSERT INTO rfq_supplier_enquiries (rfq_id, supplier_id, status)
+      VALUES ($1, $2, '${ENQUIRY_STATUSES.DRAFT}')
+      ON CONFLICT (rfq_id, supplier_id) DO UPDATE SET updated_at = NOW()
+      RETURNING id
     `,
-    [rfqId],
+    [rfqId, supplierId],
   );
-
-  for (const pack of packs) {
-    const { rows } = await pool.query<{ id: string | number }>(
-      `
-        INSERT INTO rfq_supplier_enquiries (rfq_id, supplier_id, status)
-        VALUES ($1, $2, '${ENQUIRY_STATUSES.DRAFT}')
-        ON CONFLICT (rfq_id, supplier_id) DO NOTHING
-        RETURNING id
-      `,
-      [rfqId, pack.supplierId],
-    );
-    const enquiryId = Number(rows[0]?.id);
-    if (!Number.isInteger(enquiryId)) continue;
-
+  const enquiryId = rows[0]!.id;
+  await pool.query(`DELETE FROM rfq_supplier_enquiry_items WHERE enquiry_id = $1`, [enquiryId]);
+  for (const item of items) {
     await pool.query(
-      `DELETE FROM rfq_supplier_enquiry_items WHERE enquiry_id = $1`,
-      [enquiryId],
+      `
+        INSERT INTO rfq_supplier_enquiry_items
+          (enquiry_id, line_item_id, product_id, quantity, unit_of_measure)
+        VALUES ($1, $2, $3, $4, $5)
+      `,
+      [enquiryId, item.lineItemId, item.productId, item.quantity, item.unitOfMeasure],
     );
-
-    for (const item of pack.items) {
-      await pool.query(
-        `
-          INSERT INTO rfq_supplier_enquiry_items (
-            enquiry_id,
-            line_item_id,
-            product_id,
-            quantity,
-            unit_of_measure
-          )
-          VALUES ($1, $2, $3, $4, $5)
-        `,
-        [
-          enquiryId,
-          item.lineItemId,
-          item.productId,
-          item.quantity,
-          item.unitOfMeasure,
-        ],
-      );
-    }
   }
-
-  return listEnquiriesForRfq(rfqId);
+  return enquiryId;
 };
 
-export const markDraftEnquiriesSent = async (
-  rfqId: number,
-): Promise<number> => {
-  const result = await pool.query(
-    `
-      UPDATE rfq_supplier_enquiries
-      SET status = '${ENQUIRY_STATUSES.SENT}', updated_at = NOW()
-      WHERE rfq_id = $1
-        AND status = '${ENQUIRY_STATUSES.DRAFT}'
-    `,
-    [rfqId],
-  );
-  return result.rowCount ?? 0;
+export const deleteEnquiry = async (enquiryId: number): Promise<void> => {
+  await pool.query(`DELETE FROM rfq_supplier_enquiries WHERE id = $1`, [enquiryId]);
 };

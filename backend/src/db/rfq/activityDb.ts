@@ -1,4 +1,4 @@
-import { getPool } from "../../db/_shared/index.js";
+import { getPool, withTransaction } from "../../db/_shared/index.js";
 import type { RfqActivityEvent, RfqActivityType } from "../../types/rfq.js";
 import {
   tokenCostUsd,
@@ -33,7 +33,8 @@ export const insertRfqActivity = async (input: {
   usage?: ExtractionTokenUsage | null;
 }) => {
   const tokens = tokenFields(input.usage);
-  await pool.query(
+  // Callers ignore a failed log entry; that must not break their transaction.
+  await withTransaction(() => pool.query(
     `
       INSERT INTO rfq_activity_logs (
         rfq_id,
@@ -57,7 +58,7 @@ export const insertRfqActivity = async (input: {
       tokens.tokenUsage,
       tokens.tokenCost,
     ],
-  );
+  ));
 };
 
 export const noteRfqActivity = async (

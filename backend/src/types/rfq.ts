@@ -1,3 +1,4 @@
+import type { FieldSource } from "./evidence.js";
 import type { EnquiryReply } from "./mail.js";
 import type {
   ExtraFieldValue,
@@ -68,6 +69,8 @@ export type RfqActivityType =
   | "enquiry_reply_received";
 
 export type DocumentExtractionStatus =
+  /** Kept with the RFQ but not read until a user asks for it. */
+  | "NOT_STARTED"
   | "PENDING"
   | "RUNNING"
   | "COMPLETED"
@@ -175,6 +178,9 @@ export type RfqLineItemInput = {
   extraFields?: LineExtraFields;
 };
 
+/** A line read from a document, with where each value was found. */
+export type ExtractedLineItem = RfqLineItemInput & { sources: FieldSource[] };
+
 export type Rfq = {
   id: number;
   internalId: string;
@@ -238,6 +244,8 @@ export type RfqLineItem = {
   extraFields: LineExtraFields;
   /** Labels of the template's required fields that are empty on this line. */
   missingRequiredFields?: string[];
+  /** Quantity and unit problems a person should look at. */
+  problems?: string[];
   createdAt: string;
   productMatches: LineProductMatch[];
   supplierMatches: LineSupplierMatch[];
@@ -261,6 +269,7 @@ export type RfqActivityEvent = {
 export type RfqDetail = Rfq & {
   lineItems: RfqLineItem[];
   documents: RfqDocument[];
+  sources?: RfqSourceSnapshot[];
   enquiries: SupplierEnquiry[];
   statusHistory: RfqStatusEvent[];
   activityLog?: RfqActivityEvent[];
@@ -288,6 +297,40 @@ export type RfqDocument = {
   duplicateOfDocumentId?: number | null;
   groupId: string | null;
   groupName: string;
+  /** nth upload of the same file name on this RFQ. */
+  version: number;
+  sourceSnapshotId: number | null;
+  /** Why the last extraction failed. */
+  extractionError: string;
+  extractionWarnings: string[];
+  /** Line count the document itself states; null when it does not. */
+  expectedLineCount: number | null;
+};
+
+/** The unchangeable record of an email or form this RFQ came from. */
+export type RfqSourceSnapshot = {
+  id: number;
+  relation: "ORIGINAL" | "FOLLOW_UP";
+  source: RfqSource;
+  provider: string;
+  rawReference: string;
+  hash: string;
+  subject: string;
+  fromAddress: string;
+  attachments: SourceAttachment[];
+  hasRawFile: boolean;
+  receivedAt: string | null;
+  capturedAt: string;
+};
+
+export type SourceAttachment = {
+  name: string;
+  contentType: string;
+  size: number;
+  hash: string;
+  /** False when it was not saved as a document; `note` says why. */
+  saved: boolean;
+  note: string;
 };
 
 export type RfqCreateResult = {

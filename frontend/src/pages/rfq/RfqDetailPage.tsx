@@ -14,6 +14,8 @@ import { PATHS } from "@/constants/paths";
 import { PageActions, PageStatus } from "@/components/feedback/PageStatus";
 import { usePageTitle } from "@/components/layout/PageTitle";
 import { EnquiryPreviewDialog } from "@/components/rfq/EnquiryPreviewDialog";
+import { EnquirySteps, isOnItsWay } from "@/components/rfq/EnquirySteps";
+import { QuotesTab } from "@/components/rfq/QuotesTab";
 import { RfqDetailsTab } from "@/components/rfq/RfqDetailsTab";
 import { RfqDocumentsTab } from "@/components/rfq/RfqDocumentsTab";
 import { RfqEnquiriesTab } from "@/components/rfq/RfqEnquiriesTab";
@@ -21,6 +23,8 @@ import {
   RfqLineItemsPanel,
   type DeactivateReason,
 } from "@/components/rfq/RfqLineItemsPanel";
+import { ShortlistPanel } from "@/components/rfq/ShortlistPanel";
+import { SpecReviewTab } from "@/components/rfq/SpecReviewTab";
 import { UnifiedSuppliersPanel } from "@/components/rfq/UnifiedSuppliersPanel";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -39,7 +43,6 @@ import { TablePagination } from "@/components/ui/table-pagination";
 import { Tabs } from "@/components/ui/tabs";
 import {
   DOCUMENT_EXTRACTION_STATUSES,
-  ENQUIRY_STATUSES,
   LINE_ENQUIRY_STATES,
   LINE_PROGRESS_FILTER_LABELS,
   LINE_PROGRESS_FILTER_STATES,
@@ -106,10 +109,11 @@ import {
   deleteRfqDocument,
   deleteRfqDocumentGroup,
   downloadRfqDocument,
+  downloadSourceEmail,
+  extractRfqDocument,
   extractRfqEmailBody,
   getRfq,
   previewSupplierEnquiries,
-  sendSupplierEnquiries,
   setLineItemActive,
   setRfqOutcome,
   startProductMatching,
@@ -118,9 +122,15 @@ import {
   uploadRfqDocument,
   uploadRfqDocumentGroup,
 } from "@/services/rfqService";
+import {
+  getSourcing,
+  requestSupplierException,
+  submitShortlist,
+} from "@/services/sourcingService";
 import { listSuppliers } from "@/services/supplierService";
 import { listTemplates } from "@/services/templateService";
 import { listAssignableUsers } from "@/services/usersService";
+import type { SourcingView } from "@/types/approvals";
 import type {
   EnquiryPreview,
   RfqDetail,
@@ -159,8 +169,10 @@ const templateExtraKeys = (detail: RfqDetail) =>
 const NEXT_STEP: Partial<Record<RfqDetailTab, RfqDetailTab>> = {
   [RFQ_DETAIL_TABS.DETAILS]: RFQ_DETAIL_TABS.DOCS,
   [RFQ_DETAIL_TABS.DOCS]: RFQ_DETAIL_TABS.LINES,
-  [RFQ_DETAIL_TABS.LINES]: RFQ_DETAIL_TABS.SUPPLIERS,
+  [RFQ_DETAIL_TABS.LINES]: RFQ_DETAIL_TABS.REVIEW,
+  [RFQ_DETAIL_TABS.REVIEW]: RFQ_DETAIL_TABS.SUPPLIERS,
   [RFQ_DETAIL_TABS.SUPPLIERS]: RFQ_DETAIL_TABS.ENQUIRIES,
+  [RFQ_DETAIL_TABS.ENQUIRIES]: RFQ_DETAIL_TABS.QUOTES,
 };
 
 export const RfqDetailPage = () => {
@@ -173,8 +185,10 @@ export const RfqDetailPage = () => {
   const tab: RfqDetailTab =
     rawTab === RFQ_DETAIL_TABS.LINES ||
     rawTab === RFQ_DETAIL_TABS.DOCS ||
+    rawTab === RFQ_DETAIL_TABS.REVIEW ||
     rawTab === RFQ_DETAIL_TABS.SUPPLIERS ||
-    rawTab === RFQ_DETAIL_TABS.ENQUIRIES
+    rawTab === RFQ_DETAIL_TABS.ENQUIRIES ||
+    rawTab === RFQ_DETAIL_TABS.QUOTES
       ? rawTab
       : RFQ_DETAIL_TABS.DETAILS;
   const setTab = (next: string) => {
@@ -193,7 +207,6 @@ export const RfqDetailPage = () => {
   const savedLineSigsRef = useRef<Map<number, string>>(new Map());
   const savedHeaderSigRef = useRef("");
   const extractingIdsRef = useRef<Set<number>>(new Set());
-  const userRemovedDocIdsRef = useRef<Set<number>>(new Set());
   const matchingStatusRef = useRef<string | undefined>(undefined);
 
   const [rfq, setRfq] = useState<RfqDetail | null>(null);
@@ -261,10 +274,9 @@ export const RfqDetailPage = () => {
     Record<string, string>
   >({});
   const [supplierOptions, setSupplierOptions] = useState<Supplier[]>([]);
-  const [sendingEnquiries, setSendingEnquiries] = useState(false);
-  const [resendingEnquiryId, setResendingEnquiryId] = useState<number | null>(
-    null,
-  );
+  const [sourcing, setSourcing] = useState<SourcingView | null>(null);
+  const [sourcingBusy, setSourcingBusy] = useState(false);
+  const [editingTerms, setEditingTerms] = useState<number[] | null>(null);
   const [documentToDelete, setDocumentToDelete] = useState<number | null>(null);
   const [groupToDelete, setGroupToDelete] = useState<string | null>(null);
   const [fileInputKey, setFileInputKey] = useState(0);
@@ -272,6 +284,9 @@ export const RfqDetailPage = () => {
   const [groupUploadOpen, setGroupUploadOpen] = useState(false);
   const [extractingEmail, setExtractingEmail] = useState(false);
   const [uploadingGroup, setUploadingGroup] = useState(false);
+  const [startingExtractionId, setStartingExtractionId] = useState<
+    number | null
+  >(null);
 
   const rememberSavedLines = (detail: RfqDetail) => {
     const extraKeys = templateExtraKeys(detail);
@@ -379,20 +394,7 @@ export const RfqDetailPage = () => {
       (match) => match.matchStatus === SUPPLIER_MATCH_STATUSES.SELECTED,
     ),
   );
-  // Ticked items are what gets sent: every draft pack with a ticked item goes.
-  const selectedDraftIds = (rfq?.enquiries ?? [])
-    .filter(
-      (enquiry) =>
-        enquiry.status === ENQUIRY_STATUSES.DRAFT && enquiry.items.length > 0,
-    )
-    .map((enquiry) => enquiry.id);
-  const canSendEnquiries =
-    (rfq?.status === RFQ_STATUSES.SUPPLIER_ENQUIRY ||
-      rfq?.status === RFQ_STATUSES.WAITING_FOR_QUOTES) &&
-    selectedDraftIds.length > 0 &&
-    !sendingEnquiries &&
-    // Packs match the ticks only after they are saved.
-    Object.keys(tickEdits).length === 0;
+
   const matchingCompleted =
     Boolean(rfq) &&
     (rfq?.productMatchingStatus === PRODUCT_MATCHING_JOB_STATUSES.COMPLETED ||
@@ -402,7 +404,7 @@ export const RfqDetailPage = () => {
   const lineItemsReady =
     Boolean(rfq) &&
     (extracting ||
-      lines.some((line) => line.id !== null) ||
+      lines.length > 0 ||
       (rfq ? rfqStatusReached(rfq.status, RFQ_STATUSES.REVIEW) : false));
   const suppliersReady = matchingCompleted && !matchingRunning;
   const enquiriesReady =
@@ -433,7 +435,7 @@ export const RfqDetailPage = () => {
       if (!lineItemsReady) {
         return extracting || rfq?.status === RFQ_STATUSES.EXTRACTION
           ? "Line items appear on this ticket when extraction finishes."
-          : "Upload and extract documents first. Matching and suppliers come after review.";
+          : "Upload documents, or add line items here by hand.";
       }
       if (lineItemsLocked) {
         return "Line items cannot be changed after matching has started.";
@@ -445,7 +447,7 @@ export const RfqDetailPage = () => {
         return "Suppliers appear here when product matching finishes.";
       }
       if (!matchingCompleted) {
-        return "Review the line items, then click Next to match suppliers.";
+        return "Verify the mandatory fields on Spec review, then match suppliers.";
       }
       return undefined;
     }
@@ -560,7 +562,8 @@ export const RfqDetailPage = () => {
       ? headerDirty || assigneeDirty
       : tab === RFQ_DETAIL_TABS.LINES
         ? linesDirty
-        : tab === RFQ_DETAIL_TABS.SUPPLIERS
+        : tab === RFQ_DETAIL_TABS.SUPPLIERS ||
+            tab === RFQ_DETAIL_TABS.ENQUIRIES
           ? tickEditCount > 0
           : false;
 
@@ -574,15 +577,17 @@ export const RfqDetailPage = () => {
       ),
   );
   const nextLabel =
-    tab === RFQ_DETAIL_TABS.LINES && !matchingCompleted && !matchingRunning
+    tab === RFQ_DETAIL_TABS.REVIEW && !matchingCompleted && !matchingRunning
       ? "Next: Match Suppliers"
       : `Next: ${RFQ_DETAIL_TAB_ITEMS.find((item) => item.id === nextTab)?.label ?? ""}`;
   const nextBlockedReason = (() => {
     if (tab === RFQ_DETAIL_TABS.DOCS) {
       if (extracting) return "Wait for extraction to finish.";
-      if (!lineItemsReady) return "Upload and extract documents first.";
+      if (!lineItemsReady && (rfq?.documents ?? []).length) {
+        return "Extract the documents first.";
+      }
     }
-    if (tab === RFQ_DETAIL_TABS.LINES) {
+    if (tab === RFQ_DETAIL_TABS.LINES || tab === RFQ_DETAIL_TABS.REVIEW) {
       if (extracting) return "Wait for extraction to finish.";
       if (!lines.some((line) => line.isActive && !isBlankLine(line))) {
         return "Add at least one active line item.";
@@ -590,7 +595,9 @@ export const RfqDetailPage = () => {
       if (
         !matchingCompleted &&
         !matchingRunning &&
-        rfq?.status !== RFQ_STATUSES.REVIEW
+        rfq?.status !== RFQ_STATUSES.REVIEW &&
+        // Typed lines need no extraction.
+        (rfq?.documents ?? []).length > 0
       ) {
         return "Line items must finish extraction before matching.";
       }
@@ -613,6 +620,7 @@ export const RfqDetailPage = () => {
             productMatchingStatus: detail.productMatchingStatus,
             lineItems: detail.lineItems,
             documents: detail.documents,
+            sources: detail.sources,
             enquiries: detail.enquiries ?? [],
             activeLineCount: detail.activeLineCount,
             inactiveLineCount: detail.inactiveLineCount,
@@ -654,9 +662,9 @@ export const RfqDetailPage = () => {
         .map((doc) => doc.id),
     );
     extractingIdsRef.current.forEach((id) => {
-      const stillThere = (rfq?.documents ?? []).some((doc) => doc.id === id);
-      if (!stillThere && !userRemovedDocIdsRef.current.has(id)) {
-        toast.error("Extraction failed. The document was not stored.");
+      const doc = (rfq?.documents ?? []).find((row) => row.id === id);
+      if (doc?.extractionStatus === DOCUMENT_EXTRACTION_STATUSES.FAILED) {
+        toast.error(`${doc.fileName}: ${doc.extractionError}`);
       }
     });
     extractingIdsRef.current = runningIds;
@@ -686,9 +694,51 @@ export const RfqDetailPage = () => {
   // polling until then, or the next step stays disabled until a reload.
   const extractionOpen =
     extracting || rfq?.status === RFQ_STATUSES.EXTRACTION;
+  const sending = Boolean(sourcing?.enquiries.some(isOnItsWay));
+
+  const loadSourcing = () =>
+    getSourcing(rfqId)
+      .then(setSourcing)
+      .catch(() => undefined);
+  const showsSourcing =
+    suppliersReady &&
+    (tab === RFQ_DETAIL_TABS.SUPPLIERS || tab === RFQ_DETAIL_TABS.ENQUIRIES);
+  // `rfq` changes on every reload, so both always show the same moment.
+  useEffect(() => {
+    if (showsSourcing) void loadSourcing();
+  }, [showsSourcing, rfq]);
+
+  /** After an approval step: lines, enquiries and approvals may all differ. */
+  const reloadSourcing = async () => {
+    try {
+      applyPolledDetail(await getRfq(rfqId));
+    } catch {
+      await loadSourcing();
+    }
+  };
+
+  const runSourcing = async (
+    action: () => Promise<SourcingView>,
+    message: string,
+  ) => {
+    setSourcingBusy(true);
+    try {
+      setSourcing(await action());
+      toast.success(message);
+      return true;
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "Unable to save.");
+      void loadSourcing();
+      return false;
+    } finally {
+      setSourcingBusy(false);
+    }
+  };
 
   useEffect(() => {
-    if (!extractionOpen && !matchingRunning && !waitingForQuotes) return;
+    if (!extractionOpen && !matchingRunning && !waitingForQuotes && !sending) {
+      return;
+    }
     const load = () => {
       void getRfq(rfqId)
         .then(applyPolledDetail)
@@ -697,12 +747,12 @@ export const RfqDetailPage = () => {
     load();
     const poll = window.setInterval(
       load,
-      extractionOpen || matchingRunning
+      extractionOpen || matchingRunning || sending
         ? RFQ_POLL_ACTIVE_MS
         : RFQ_POLL_IDLE_MS,
     );
     return () => window.clearInterval(poll);
-  }, [extractionOpen, matchingRunning, waitingForQuotes, rfqId]);
+  }, [extractionOpen, matchingRunning, waitingForQuotes, sending, rfqId]);
 
   useEffect(() => {
     const discardUnsaved = (keepalive: boolean) => {
@@ -951,6 +1001,12 @@ export const RfqDetailPage = () => {
         showMissingFields(err);
         return false;
       }
+      if (
+        err instanceof ApiError &&
+        err.code === API_ERROR_CODES.REQUIRED_FIELDS_UNVERIFIED
+      ) {
+        setTab(RFQ_DETAIL_TABS.REVIEW);
+      }
       toast.error(
         err instanceof ApiError ? err.message : "Unable to start matching.",
       );
@@ -974,7 +1030,7 @@ export const RfqDetailPage = () => {
 
   /**
    * Guided flow: saves pending changes, then moves to the next step. Leaving
-   * Line Items starts supplier matching the first time.
+   * Spec review starts supplier matching the first time.
    */
   const goNext = async () => {
     const next = NEXT_STEP[tab];
@@ -983,7 +1039,7 @@ export const RfqDetailPage = () => {
     try {
       if (!finished && !(await saveHeader({ quiet: true }))) return;
       if (
-        tab === RFQ_DETAIL_TABS.LINES &&
+        tab === RFQ_DETAIL_TABS.REVIEW &&
         !matchingCompleted &&
         !matchingRunning &&
         !(await runMatching())
@@ -1143,6 +1199,7 @@ export const RfqDetailPage = () => {
             : line,
         ),
       );
+      void loadSourcing();
       toast.success("Catalog product confirmed.");
     } catch (err) {
       toast.error(
@@ -1264,38 +1321,6 @@ export const RfqDetailPage = () => {
     }
   };
 
-  const sendEnquiryIds = async (enquiryIds: number[], resent: boolean) => {
-    const detail = await sendSupplierEnquiries(rfqId, enquiryIds);
-    applyPolledDetail(detail);
-    toast.success(resent ? "Enquiry email resent." : "Enquiry emails sent.");
-  };
-
-  const sendEnquiries = async () => {
-    if (!canSendEnquiries) return;
-    setSendingEnquiries(true);
-    try {
-      await sendEnquiryIds(selectedDraftIds, false);
-    } catch (err) {
-      toast.error(
-        err instanceof ApiError ? err.message : "Unable to send enquiries.",
-      );
-    } finally {
-      setSendingEnquiries(false);
-    }
-  };
-
-  const resendEnquiry = async (enquiryId: number) => {
-    setResendingEnquiryId(enquiryId);
-    try {
-      await sendEnquiryIds([enquiryId], true);
-    } catch (err) {
-      toast.error(
-        err instanceof ApiError ? err.message : "Unable to resend the enquiry.",
-      );
-    } finally {
-      setResendingEnquiryId(null);
-    }
-  };
 
   const applyDocument = (document: RfqDocument) => {
     setRfq((current) =>
@@ -1379,7 +1404,6 @@ export const RfqDetailPage = () => {
     if (!documentToDelete) return;
     setDeleting(true);
     try {
-      userRemovedDocIdsRef.current.add(documentToDelete);
       const removed = await deleteRfqDocument(rfqId, documentToDelete);
       pendingDocIdsRef.current.delete(documentToDelete);
       toast.success(
@@ -1397,6 +1421,19 @@ export const RfqDetailPage = () => {
       );
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const onExtractDocument = async (docId: number) => {
+    setStartingExtractionId(docId);
+    try {
+      applyPolledDetail(await extractRfqDocument(rfqId, docId));
+    } catch (err) {
+      toast.error(
+        err instanceof ApiError ? err.message : "Unable to start extraction.",
+      );
+    } finally {
+      setStartingExtractionId(null);
     }
   };
 
@@ -1629,31 +1666,16 @@ export const RfqDetailPage = () => {
                   </Button>
                 ) : null}
                 {tab === RFQ_DETAIL_TABS.ENQUIRIES && enquiriesReady ? (
-                  <>
-                    {(rfq.enquiries ?? []).length > 0 ? (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        disabled={previewLoading}
-                        onClick={() => void openPreview()}
-                      >
-                        Preview
-                      </Button>
-                    ) : null}
+                  (rfq.enquiries ?? []).length > 0 ? (
                     <Button
                       type="button"
-                      variant="secondary"
-                      disabled={!canSendEnquiries}
-                      onClick={() => void sendEnquiries()}
+                      variant="outline"
+                      disabled={previewLoading}
+                      onClick={() => void openPreview()}
                     >
-                      {sendingEnquiries ? (
-                        <Loader2 className="animate-spin" />
-                      ) : null}
-                      {sendingEnquiries
-                        ? "Sending…"
-                        : `Send enquiries${selectedDraftIds.length ? ` (${selectedDraftIds.length})` : ""}`}
+                      Preview
                     </Button>
-                  </>
+                  ) : null
                 ) : null}
                 {finished ? null : (
                   <Button
@@ -1733,8 +1755,24 @@ export const RfqDetailPage = () => {
                       }
                     />
                   ) : null}
+                  {tab === RFQ_DETAIL_TABS.REVIEW ? (
+                    <SpecReviewTab
+                      rfqId={rfqId}
+                      extracting={extractionOpen}
+                      unsavedChanges={linesDirty || headerDirty}
+                      onValueChanged={() => void load(true)}
+                    />
+                  ) : null}
                   {tab === RFQ_DETAIL_TABS.DOCS ? (
                     <RfqDocumentsTab
+                      sources={rfq.sources ?? []}
+                      startingExtractionId={startingExtractionId}
+                      onExtract={(docId) => void onExtractDocument(docId)}
+                      onDownloadEmail={(source) =>
+                        void downloadSourceEmail(rfqId, source.id).catch(() =>
+                          toast.error("Unable to download the email."),
+                        )
+                      }
                       documents={filteredDocuments}
                       lineItems={rfq.lineItems ?? []}
                       documentQuery={docQuery}
@@ -1771,8 +1809,39 @@ export const RfqDetailPage = () => {
                       }}
                     />
                   ) : null}
+                  {tab === RFQ_DETAIL_TABS.SUPPLIERS &&
+                  suppliersReady &&
+                  sourcing ? (
+                    <ShortlistPanel
+                      sourcing={sourcing}
+                      unsaved={tickEditCount > 0}
+                      busy={sourcingBusy}
+                      finished={!canSelectSuppliers}
+                      onSubmit={() =>
+                        void runSourcing(
+                          () => submitShortlist(rfqId),
+                          "Shortlist sent to the approver.",
+                        )
+                      }
+                      onChanged={() => void reloadSourcing()}
+                    />
+                  ) : null}
                   {tab === RFQ_DETAIL_TABS.SUPPLIERS ? (
                     <UnifiedSuppliersPanel
+                      sourcing={sourcing}
+                      sourcingBusy={sourcingBusy}
+                      onRequestException={(lineItemId, supplierId, reason) =>
+                        runSourcing(
+                          () =>
+                            requestSupplierException(rfqId, {
+                              lineItemId,
+                              supplierId,
+                              reason,
+                            }),
+                          "Exception sent to the approver.",
+                        )
+                      }
+                      onSourcingChanged={() => void reloadSourcing()}
                       lines={pagedSupplierLines.items}
                       coverageLines={filteredSupplierLines}
                       suppliers={supplierOptions}
@@ -1803,6 +1872,27 @@ export const RfqDetailPage = () => {
                       enquiryStateFor={enquiryStateFor}
                     />
                   ) : null}
+                  {tab === RFQ_DETAIL_TABS.ENQUIRIES &&
+                  enquiriesReady &&
+                  !finished &&
+                  sourcing ? (
+                    <EnquirySteps
+                      rfqId={rfqId}
+                      sourcing={sourcing}
+                      unsaved={tickEditCount > 0}
+                      editing={editingTerms}
+                      onEdit={setEditingTerms}
+                      onChanged={reloadSourcing}
+                    />
+                  ) : null}
+                  {tab === RFQ_DETAIL_TABS.QUOTES ? (
+                    <QuotesTab
+                      rfqId={rfqId}
+                      name={rfq.internalId}
+                      finished={finished}
+                      onChanged={() => void load(true)}
+                    />
+                  ) : null}
                   {tab === RFQ_DETAIL_TABS.ENQUIRIES ? (
                     <RfqEnquiriesTab
                       matchingRunning={matchingRunning}
@@ -1811,9 +1901,10 @@ export const RfqDetailPage = () => {
                       enquiries={rfq.enquiries ?? []}
                       lines={viewLines}
                       query={enquirySearch.trim().toLowerCase()}
-                      resendingId={resendingEnquiryId}
+                      states={sourcing?.enquiries ?? []}
                       onSetItems={setSupplierItems}
-                      onResend={(enquiryId) => void resendEnquiry(enquiryId)}
+                      onEditTerms={(enquiryId) => setEditingTerms([enquiryId])}
+                      onChanged={() => void reloadSourcing()}
                     />
                   ) : null}
                 </div>
@@ -1852,8 +1943,9 @@ export const RfqDetailPage = () => {
         description={
           tab === RFQ_DETAIL_TABS.LINES
             ? "Your edits to the line items will be saved."
-            : tab === RFQ_DETAIL_TABS.SUPPLIERS
-              ? "Your supplier selections will be saved and the enquiries updated to match."
+            : tab === RFQ_DETAIL_TABS.SUPPLIERS ||
+                tab === RFQ_DETAIL_TABS.ENQUIRIES
+              ? "Your supplier selections will be saved. A changed shortlist needs approval again."
               : "Your changes to the RFQ details will be saved."
         }
         confirmLabel="Save"

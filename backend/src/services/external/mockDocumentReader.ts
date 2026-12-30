@@ -138,8 +138,13 @@ const findTable = (lines: string[]): Table | null => {
 };
 
 const isTableRow = (table: Table, row: string[]) => {
-  const at = table.labels.findIndex((label) => columnKeyFor(label) === "quantity");
-  return at >= 0 && /^[\d.,]+(?:\s*[a-z]+)?$/i.test(row[at] ?? "");
+  const cell = (key: string) =>
+    row[table.labels.findIndex((label) => columnKeyFor(label) === key)] ?? "";
+  return (
+    /^[\d.,]+(?:\s*[a-z]+)?$/i.test(cell("quantity")) ||
+    // A numbered item whose quantity is missing or odd is still an item.
+    (/^\d[\d.]*$/.test(cell("line_no")) && Boolean(cell("short_description")))
+  );
 };
 
 const fromTable = (table: Table, currency: string): MockBuyLine[] => {
@@ -155,7 +160,7 @@ const fromTable = (table: Table, currency: string): MockBuyLine[] => {
         no: cell("line_no"),
         description,
         makers: makersOf(cell("maker"), cell("part")),
-        quantity: quantity?.[1] ?? "",
+        quantity: quantity?.[1] ?? cell("quantity"),
         unit: cell("uom") || (quantity?.[2] ?? ""),
         spec: cell("technical_specification"),
         currency: cell("currency").toUpperCase() || currency,

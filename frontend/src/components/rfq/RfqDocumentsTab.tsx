@@ -7,12 +7,13 @@ import {
 } from "react";
 import { CloudUpload, FolderOpen, Loader2, Trash2, X } from "lucide-react";
 import { RestrictionCard } from "@/components/rfq/RfqPrimitives";
+import { RfqSources } from "@/components/rfq/RfqSources";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { DOCUMENT_EXTRACTION_STATUSES } from "@/constants/rfq";
 import { OverflowCell } from "@/components/table/OverflowText";
 import { cn } from "@/lib/utils";
-import type { RfqDocument, RfqLineItem } from "@/types/rfq";
+import type { RfqDocument, RfqLineItem, RfqSourceSnapshot } from "@/types/rfq";
 
 const totalQuantity = (items: RfqLineItem[], documentId: number) => {
   const sum = items.reduce((total, item) => {
@@ -33,6 +34,11 @@ const totalQuantity = (items: RfqLineItem[], documentId: number) => {
 };
 
 type RfqDocumentsTabProps = {
+  sources: RfqSourceSnapshot[];
+  /** Document whose reading is being requested. */
+  startingExtractionId: number | null;
+  onExtract: (docId: number) => void;
+  onDownloadEmail: (source: RfqSourceSnapshot) => void;
   documents: RfqDocument[];
   lineItems: RfqLineItem[];
   documentQuery: string;
@@ -58,6 +64,10 @@ type RfqDocumentsTabProps = {
 };
 
 export const RfqDocumentsTab = ({
+  sources,
+  startingExtractionId,
+  onExtract,
+  onDownloadEmail,
   documents,
   lineItems,
   documentQuery,
@@ -356,6 +366,7 @@ export const RfqDocumentsTab = ({
           </div>
         </div>
       ) : null}
+      <RfqSources sources={sources} onDownload={onDownloadEmail} />
       {documents.length === 0 ? (
         <p className="py-6 text-center text-sm text-muted-foreground">
           {documentQuery
@@ -393,9 +404,15 @@ export const RfqDocumentsTab = ({
                   doc.extractionStatus === DOCUMENT_EXTRACTION_STATUSES.PENDING;
                 const failed =
                   doc.extractionStatus === DOCUMENT_EXTRACTION_STATUSES.FAILED;
+                const notRead =
+                  doc.extractionStatus ===
+                  DOCUMENT_EXTRACTION_STATUSES.NOT_STARTED;
+                const notes = failed
+                  ? [doc.extractionError].filter(Boolean)
+                  : (doc.extractionWarnings ?? []);
                 const lineCount = doc.extractedLineCount ?? 0;
                 const activeCount = doc.activeLineCount ?? lineCount;
-                const showCounts = !failed && !extracting;
+                const showCounts = !failed && !extracting && !notRead;
                 const isFirstInGroup = isGroup && index === 0;
                 const isLastInGroup = isGroup && index === groupDocs.length - 1;
 
@@ -420,17 +437,36 @@ export const RfqDocumentsTab = ({
                     </td>
                     <td className="max-w-0 px-3 py-2">
                       <OverflowCell
-                        text={doc.fileName}
+                        text={
+                          (doc.version ?? 1) > 1
+                            ? `${doc.fileName} (version ${doc.version})`
+                            : doc.fileName
+                        }
                         className={
                           isGroup && !isFirstInGroup ? "pl-4" : undefined
                         }
                       />
+                      {notes.map((note) => (
+                        <p
+                          key={note}
+                          className={cn(
+                            "text-xs",
+                            failed
+                              ? "text-destructive"
+                              : "text-amber-800 dark:text-amber-200",
+                          )}
+                        >
+                          {note}
+                        </p>
+                      ))}
                     </td>
                     <td className="px-3 py-2 tabular-nums text-muted-foreground">
                       {failed ? (
                         <span className="font-medium text-destructive">
                           Extraction failed
                         </span>
+                      ) : notRead ? (
+                        <span className="font-medium">Not read</span>
                       ) : extracting ? (
                         <span className="inline-flex items-center gap-1 font-medium text-primary">
                           <Loader2 className="size-3 animate-spin" />
@@ -447,9 +483,25 @@ export const RfqDocumentsTab = ({
                       {showCounts ? Math.max(lineCount - activeCount, 0) : ""}
                     </td>
                     <td className="px-3 py-2 tabular-nums text-muted-foreground">
-                      {failed ? "" : totalQuantity(lineItems, doc.id)}
+                      {failed || notRead
+                        ? ""
+                        : totalQuantity(lineItems, doc.id)}
                     </td>
-                    <td className="px-3 py-2">
+                    <td className="space-y-1 px-3 py-2">
+                      {(failed || notRead) && canExtract ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={startingExtractionId !== null}
+                          aria-label={`${failed ? "Try again" : "Extract"}: ${doc.fileName}`}
+                          onClick={() => onExtract(doc.id)}
+                        >
+                          {startingExtractionId === doc.id ? (
+                            <Loader2 className="animate-spin" />
+                          ) : null}
+                          {failed ? "Try again" : "Extract"}
+                        </Button>
+                      ) : null}
                       <Button
                         type="button"
                         size="sm"

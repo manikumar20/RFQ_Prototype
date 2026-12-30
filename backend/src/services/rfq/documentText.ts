@@ -285,21 +285,24 @@ export const pdfRowText = async (
       ];
     });
     const lines = linesFromItems(items);
-    if (lines) pages.push(lines);
+    pages.push(lines);
     if (onPage) await onPage(pageNumber, total);
   }
-  return { pageCount: total, text: pages.join("\n") };
+  // `pages` keeps empty pages, so its index is the page number minus one.
+  return { pages, text: pages.filter(Boolean).join("\n") };
 };
+
+export type PdfPart = { buffer: Buffer; /** Page number in the whole file. */ firstPage: number };
 
 export const splitPdfParts = async (
   buffer: Buffer,
   pageSize = PDF_PART_PAGES,
-) => {
+): Promise<PdfPart[]> => {
   const source = await PDFDocument.load(buffer, { ignoreEncryption: true });
   const pageCount = source.getPageCount();
-  if (pageCount <= pageSize) return [buffer];
+  if (pageCount <= pageSize) return [{ buffer, firstPage: 1 }];
   const partCount = Math.ceil(pageCount / pageSize);
-  const parts: Buffer[] = [];
+  const parts: PdfPart[] = [];
   for (let index = 0; index < partCount; index += 1) {
     const start = Math.floor((pageCount * index) / partCount);
     const end = Math.floor((pageCount * (index + 1)) / partCount);
@@ -309,7 +312,7 @@ export const splitPdfParts = async (
       Array.from({ length: end - start }, (_, offset) => start + offset),
     );
     pages.forEach((page) => part.addPage(page));
-    parts.push(Buffer.from(await part.save()));
+    parts.push({ buffer: Buffer.from(await part.save()), firstPage: start + 1 });
   }
   return parts;
 };

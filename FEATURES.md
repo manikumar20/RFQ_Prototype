@@ -272,6 +272,40 @@
 
 ---
 
+## 15. EVIDENCE, INTAKE AND SUPPLIER COMPLIANCE (v1.2, 29 Dec 2026)
+
+Tested with simulated AI and email only.
+
+- Intake saves the original email and its attachments and starts extraction. The same email or the same RFQ No. never creates a second RFQ.
+- Every extracted value has its document, page or sheet, text and confidence. The **Spec review** tab verifies, corrects or asks for clarification.
+- Supplier matching cannot start until every mandatory field is verified or has an approved exception.
+- Suppliers have an approval status, certificates (typed or CSV import) and restrictions. Section 16 says how they are used.
+- Key actions are written to `audit_events`. The database refuses changes and deletes there.
+- Stored mailbox tokens are encrypted.
+
+## 16. ELIGIBILITY, APPROVALS, SENDING AND REPLIES (v1.3, 29 Dec 2026)
+
+Tested with simulated AI and email only. This section replaces ENQ-002 to ENQ-005 above where they differ.
+
+- Each supplier on a line is Eligible, Review or Blocked, with reasons and a score breakdown. A blocked supplier cannot be ticked without an approved exception. A line with no usable supplier raises a sourcing task.
+- Shortlists, enquiries and exceptions need approval under versioned rules. With no matching rule, approval is refused. Nobody approves their own request, and a rejection needs a reason. If the content changes, the approval no longer counts.
+- Enquiries have versions: Draft, Pending approval, Approved, Sent, Superseded. Editing an approved or sent version makes a new one. The same version is never sent twice, so there is no resend.
+- Sending goes through a queue with limited retries. When a result is unknown, Sent Items is checked before another try. Cancelling an RFQ stops queued emails.
+- Reply files are saved. A later reply with files replaces the earlier quote, and the original is kept. Late replies are marked. Replies that cannot be placed go to **Unplaced replies**.
+- `npm run accuracy --workspace backend` scores extraction against labelled RFQs.
+
+## 17. QUOTES, COMPARISON, AWARD AND DASHBOARD (v1.4, 29 Dec 2026)
+
+Tested with simulated AI and email only.
+
+- A quote is read from each reply. The buyer checks it against the source text and confirms it. A value that is not in the document stays empty. A quote can also be typed by hand.
+- Confirmed quotes are compared line by line on landed cost and lead time, with the score breakdown. Offers that cannot be scored show the reason.
+- The buyer awards each line to one supplier; different lines can go to different suppliers. Choosing another than the best score needs a written reason. A super admin approves (placeholder rule), and a changed quote cancels the request.
+- A submitted award keeps its rates, inputs and scores.
+- Dashboard for all roles; users see their own RFQs only. The RFQ list shows the next action and the days until closing.
+- Audit trail as CSV and an evidence pack as ZIP for each RFQ.
+- Not built: splitting one line's quantity between suppliers, automatic exchange rates, customer quotation from the award.
+
 # CROSS-REFERENCE ANALYSIS
 
 ## Screens Without Linked Features
@@ -316,7 +350,7 @@
 
 # MCP SERVER RESULT
 
-Built in `mcp-server` with 53 tools. Tested on 27 December 2026.
+Built in `mcp-server` with 53 tools. Tested on 27 December 2026. Four tools for the approval steps were added on 29 December 2026; those have only been type-checked.
 
 - Full run of every tool against the running app, with results checked: 93 checks passed.
 - Every tool also called through MCP Inspector. Tools that change something were taken only as far as the confirmation step or a refusal there.

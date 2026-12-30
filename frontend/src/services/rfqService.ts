@@ -1,4 +1,4 @@
-import { apiDownload, apiRequest } from "@/services/client";
+import { apiDownload, apiOpenPdf, apiRequest } from "@/services/client";
 import type {
   EnquiryPreview,
   PagedListResponse,
@@ -228,6 +228,26 @@ export const downloadRfqDocument = (
   documentId: number,
   fileName: string,
 ) => apiDownload(`/rfqs/${rfqId}/documents/${documentId}/download`, fileName);
+
+/** Opens a PDF at the page; other file types are downloaded. */
+export const openRfqDocument = (
+  rfqId: string,
+  documentId: number,
+  fileName: string,
+  page: number | null,
+) =>
+  fileName.toLowerCase().endsWith(".pdf")
+    ? apiOpenPdf(`/rfqs/${rfqId}/documents/${documentId}/download`, page)
+    : downloadRfqDocument(rfqId, documentId, fileName);
+
+/** Reads a document that failed, or that was kept without being read. */
+export const extractRfqDocument = (rfqId: string, documentId: number) =>
+  apiRequest<RfqDetail>(`/rfqs/${rfqId}/documents/${documentId}/extract`, {
+    method: "POST",
+  });
+
+export const downloadSourceEmail = (rfqId: string, sourceId: number) =>
+  apiDownload(`/rfqs/${rfqId}/sources/${sourceId}/email`, "Original email.eml");
 
 export const deleteRfqDocument = (rfqId: string, documentId: number) =>
   apiRequest<{ deletedLineCount: number }>(

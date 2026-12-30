@@ -1,6 +1,8 @@
 import { FileSpreadsheet, Loader2, X } from "lucide-react";
-import { StatusBadge } from "@/components/rfq/RfqPrimitives";
-import { ENQUIRY_STATUS_LABELS } from "@/constants/rfq";
+import { termsText } from "@/components/approvals/ApprovalDetails";
+import { StateBadge } from "@/components/ui/state-badge";
+import { VERSION_STATUS_LABELS } from "@/constants/approvals";
+import { toDateTimeDisplay } from "@/lib/dates";
 import { displayValue } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { EnquiryPreview } from "@/types/rfq";
@@ -43,7 +45,8 @@ export const EnquiryPreviewDialog = ({
               Enquiry preview
             </h2>
             <p className="text-sm text-muted-foreground">
-              What each supplier receives. Customer details are never included.
+              Every version of each enquiry, as the supplier gets it. Customer
+              details are never included.
             </p>
           </div>
           <button
@@ -68,7 +71,7 @@ export const EnquiryPreviewDialog = ({
           ) : (
             previews.map((preview) => (
               <div
-                key={preview.enquiryId}
+                key={preview.versionId}
                 className="overflow-hidden rounded-md border bg-card shadow-sm"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/40 px-3 py-2">
@@ -77,13 +80,27 @@ export const EnquiryPreviewDialog = ({
                       {displayValue(preview.supplierName)}
                     </span>
                     <span className="text-xs text-muted-foreground">
-                      {preview.rows.length}{" "}
+                      Version {preview.version} · {preview.rows.length}{" "}
                       {preview.rows.length === 1 ? "item" : "items"}
                     </span>
                   </div>
-                  <StatusBadge status={preview.status}>
-                    {ENQUIRY_STATUS_LABELS[preview.status] ?? preview.status}
-                  </StatusBadge>
+                  <StateBadge state={preview.versionStatus}>
+                    {VERSION_STATUS_LABELS[preview.versionStatus]}
+                  </StateBadge>
+                </div>
+                <div className="space-y-0.5 border-b px-3 py-2 text-xs text-muted-foreground">
+                  <p>
+                    To {preview.toEmail || "no email address saved"} ·{" "}
+                    {preview.subject}
+                  </p>
+                  <p>
+                    {preview.deadline
+                      ? `Quote by ${toDateTimeDisplay(preview.deadline)}`
+                      : "No deadline set"}
+                  </p>
+                  {termsText(preview.terms).map((line) => (
+                    <p key={line}>{line}</p>
+                  ))}
                 </div>
                 {preview.attachment ? (
                   <p className="flex items-center gap-2 border-b px-3 py-2 text-xs text-muted-foreground">

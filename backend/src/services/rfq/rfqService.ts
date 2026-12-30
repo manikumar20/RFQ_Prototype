@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   assignRfq as assignRfqRow,
   claimGroupMerge,
@@ -11,6 +11,7 @@ import {
   deleteLineItem as deleteLineItemRow,
   deleteRfq as deleteRfqRow,
   deleteRfqDocument as deleteRfqDocumentRow,
+  failDocumentExtraction,
   failInterruptedExtractions,
   fillMissingRfqNumbers,
   findDocumentByHash,
@@ -30,6 +31,8 @@ import {
   loadRfqDetail,
   resetDocumentForRerun,
   resetGroupMerge,
+  saveExtractionReport,
+  setLineItemDocument,
   fillEmptyRfqColumn,
   type FillableRfqColumn,
   mergeRfqHeaderFields,
@@ -45,12 +48,56 @@ import {
   updateRfqStatus,
 } from "../../db/rfq/rfqDb.js";
 import { insertRfqActivity, noteRfqActivity } from "../../db/rfq/activityDb.js";
+import { listFieldEvidence, saveReadEvidence } from "../../db/rfq/evidenceDb.js";
+import {
+  findRawEmailFile,
+  insertSourceSnapshot,
+  listSourceSnapshots,
+} from "../../db/rfq/snapshotDb.js";
+import { recordAudit } from "../../db/audit/auditDb.js";
+import { markFieldCorrected, markFieldVerified } from "../../db/rfq/evidenceDb.js";
+import { closeClarification } from "../../db/rfq/taskDb.js";
+import { AUDIT_ACTIONS, AUDIT_ENTITIES, type AuditAction } from "../../types/audit.js";
+import {
+  EVIDENCE_ORIGINS,
+  type FieldSource,
+  type SpecReview,
+} from "../../types/evidence.js";
+import { fileSha256, sha256, storedFilePath, storeFile, unlinkStoredFile } from "./documentFiles.js";
+import { lineFieldValues, lineProblems } from "./fieldEvidence.js";
+import {
+  HEADER_FIELDS,
+  HEADER_KEY_BY_INPUT,
+  hasOwnColumn,
+  headerValue,
+} from "./headerFields.js";
+import {
+  isReviewed,
+  keepReviewedValues,
+  recordLineEdits,
+  recordMergedLine,
+  recordReadLine,
+  recordSystemItemNumber,
+  recordTypedLine,
+} from "./lineEvidence.js";
+import {
+  assertNotBeingRead,
+  assertUsableQuantity,
+  buildSpecReview,
+  correctField,
+  linesNotReady,
+  requestClarification,
+  requestMissingFields,
+  verifyFields,
+  type FieldRef,
+} from "./specReviewService.js";
 import { emptyTokenUsage } from "./extractionTokens.js";
 import { env } from "../../config/env.js";
 import { findUserById } from "../../db/auth/authDb.js";
 import type { AuthUser } from "../../types/auth.js";
 import type {
   EmailRfqInput,
+  ExtractedLineItem,
   LineItemInactiveReason,
   Rfq,
   RfqCreateResult,
@@ -79,11 +126,13 @@ import {
   rfqDocumentsLocked,
   SUPPLIER_MATCH_STATUSES,
 } from "./rfqConstants.js";
-import { setSupplierMatchStatus } from "../../db/rfq/supplierMatchDb.js";
+import { listEnquiriesForRfq, setSupplierMatchStatus } from "../../db/rfq/supplierMatchDb.js";
+import { enquiryEmail } from "../mail/enquiryMailService.js";
 import { pairLines } from "./linePairing.js";
 import { cleanExtraFields } from "../templates/extraFieldValues.js";
 import { extractRfqHeaderFields } from "./headerExtraction.js";
-import { enquiryContentsForRfq } from "../mail/enquiryMailService.js";
+import { accessTokenForUser } from "../mail/mailService.js";
+import { wakeOutbox } from "../mail/outboxWorker.js";
 import {
   fieldsForRfq,
   missingRequiredFields,
@@ -106,21 +155,38 @@ import { customerKeyFor } from "../../db/rfq/matchingDb.js";
 import { splitMultiMakerLines } from "./lineSplitService.js";
 import {
   addManualLineSupplier,
-  buildVendorEnquiries,
   matchLineSuppliers,
   matchRfqLineSuppliers,
-  refreshVendorEnquiryPacks,
   selectLineSupplier,
-  sendVendorEnquiries,
 } from "./supplierMatchService.js";
+import {
+  buildSourcingView,
+  editEnquiryTerms,
+  prepareEnquiries,
+  queueEnquiries,
+  refreshAfterChange,
+  stopSourcing,
+  submitEnquiries,
+} from "./enquiryService.js";
+import { requestFieldException, requestSupplierException } from "./exceptionService.js";
+import {
+  assertInSourcing,
+  assertNotBarred,
+  auditSupplierChoice,
+  loadSourcingFacts,
+  submitShortlist,
+} from "./sourcingService.js";
+import type { EnquiryTerms, SourcingView } from "../../types/sourcing.js";
+import { listEnquiryVersions } from "../../db/rfq/enquiryVersionDb.js";
 import { createSupplier } from "../suppliers/supplierService.js";
 import { linkProductSupplier } from "../../db/products/productDb.js";
 import {
   MASTER_STATUSES,
+  SUPPLIER_APPROVAL_STATUSES,
   type Supplier,
   type SupplierInput,
 } from "../../types/masters.js";
-import { PG_ERROR_CODES } from "../../db/_shared/index.js";
+import { PG_ERROR_CODES, withTransaction } from "../../db/_shared/index.js";
 
 const assertCanViewRfq = (rfq: Rfq, user: AuthUser) => {
   if (isAdminRole(user.role)) return;
@@ -140,7 +206,7 @@ const requireRfq = async (rfqId: number): Promise<Rfq> => {
   return rfq;
 };
 
-const requireAccessibleRfq = async (rfqId: number, user: AuthUser) => {
+export const requireAccessibleRfq = async (rfqId: number, user: AuthUser) => {
   const rfq = await requireRfq(rfqId);
   assertCanViewRfq(rfq, user);
   return rfq;
@@ -153,11 +219,16 @@ const requireDetail = async (rfqId: number): Promise<RfqDetail> => {
       code: "RFQ_NOT_FOUND",
     });
   }
-  const fields = await fieldsForRfq(detail);
+  const [fields, sources] = await Promise.all([
+    fieldsForRfq(detail),
+    listSourceSnapshots(rfqId),
+  ]);
   return {
     ...detail,
+    sources,
     lineItems: detail.lineItems.map((line) => ({
       ...line,
+      problems: line.isActive ? lineProblems(line) : [],
       missingRequiredFields: line.isActive
         ? missingRequiredFields(line, fields)
         : [],
@@ -175,7 +246,7 @@ const matchContextFor = (rfq: Rfq): MatchContext => ({
 });
 
 /** Before the first upload, freeze the Default template onto the RFQ. */
-const ensureRfqTemplate = async (rfq: Rfq) => {
+export const ensureRfqTemplate = async (rfq: Rfq) => {
   if (rfq.templateFields.length) return;
   const template = await requireDefaultTemplate();
   await setRfqTemplateRow(rfq.id, template.id, template.fields);
@@ -222,11 +293,7 @@ const ensureRfqSupplierMatches = async (rfqId: number): Promise<boolean> => {
   const items = await listActiveLineItems(rfqId);
   if (!items.some(lineNeedsSupplierMatch)) return false;
   await matchRfqLineSuppliers(items, rfq.templateFields);
-  const matched = await listActiveLineItems(rfqId);
-  const enquiries = await refreshVendorEnquiryPacks(matched, rfqId);
-  if (enquiries.some((enquiry) => enquiry.status === ENQUIRY_STATUSES.DRAFT)) {
-    await updateRfqStatus(rfqId, RFQ_STATUSES.SUPPLIER_ENQUIRY);
-  }
+  await refreshAfterChange(rfqId, null);
   return true;
 };
 
@@ -274,7 +341,8 @@ const uniqueNumberConflict = (error: unknown) => {
 
 const saveRfqOrThrowUnique = async <T>(run: () => Promise<T>): Promise<T> => {
   try {
-    return await run();
+    // A savepoint, so a clash can be handled inside a larger transaction.
+    return await withTransaction(run);
   } catch (error) {
     const conflict = uniqueNumberConflict(error);
     if (conflict) throw conflict;
@@ -289,11 +357,80 @@ const reuseExistingRfq = async (
   const existing = await findRfqByRfqNoOrDocNo(customerRfqNumber, docNumber);
   if (!existing) return undefined;
   try {
-    await fillMissingRfqNumbers(existing.id, customerRfqNumber, docNumber);
+    await withTransaction(() =>
+      fillMissingRfqNumbers(existing.id, customerRfqNumber, docNumber),
+    );
   } catch (error) {
     if (!uniqueNumberConflict(error)) throw error;
   }
   return requireDetail(existing.id);
+};
+
+const audit = (
+  rfqId: number,
+  action: AuditAction,
+  actorId: number | null,
+  data: Record<string, unknown> = {},
+) =>
+  recordAudit({
+    actorId,
+    action,
+    entityType: AUDIT_ENTITIES.RFQ,
+    entityId: rfqId,
+    rfqId,
+    data,
+  });
+
+/** The form as typed is the original source of a manual RFQ. */
+const recordManualSource = async (
+  rfq: Rfq,
+  input: RfqHeaderInput,
+  user: AuthUser,
+) => {
+  const form = JSON.stringify(input);
+  const snapshotId = await insertSourceSnapshot({
+    rfqId: rfq.id,
+    relation: "ORIGINAL",
+    source: RFQ_SOURCES.MANUAL,
+    rawReference: String(rfq.id),
+    hash: sha256(form),
+    bodyText: form,
+    bodyHash: sha256(form),
+  });
+  await audit(rfq.id, AUDIT_ACTIONS.RFQ_SOURCE_CAPTURED, user.sub, { snapshotId });
+  for (const { key } of HEADER_FIELDS) {
+    const value = headerValue(rfq, key);
+    if (!value) continue;
+    await markFieldVerified({
+      rfqId: rfq.id,
+      lineItemId: null,
+      key,
+      value,
+      userId: user.sub,
+      origin: EVIDENCE_ORIGINS.MANUAL,
+    });
+  }
+};
+
+/** Evidence for the header fields an email filled in. */
+export const recordEmailHeader = async (rfq: Rfq, sources: FieldSource[]) => {
+  const bySource = new Map(
+    sources.map((source) => [
+      HEADER_KEY_BY_INPUT[source.key as keyof RfqHeaderInput],
+      source,
+    ]),
+  );
+  await saveReadEvidence(
+    rfq.id,
+    null,
+    HEADER_FIELDS.flatMap(({ key }) => {
+      const source = bySource.get(key);
+      const value = headerValue(rfq, key);
+      return source && value
+        ? [{ ...source, key, value, documentId: null, documentVersion: null }]
+        : [];
+    }),
+  );
 };
 
 export const createRfqForm = async (
@@ -313,7 +450,11 @@ export const createRfqForm = async (
   if (reused) return { created: false, rfq: reused };
 
   try {
-    const rfq = await insertRfq(input, user.sub);
+    const rfq = await withTransaction(async () => {
+      const created = await insertRfq(input, user.sub);
+      await recordManualSource(created, input, user);
+      return created;
+    });
     return {
       created: true,
       rfq: {
@@ -352,7 +493,7 @@ export const ensureEmailRfq = async (
   if (reused) return { created: false, rfq: reused };
 
   try {
-    const rfq = await insertEmailRfq(input);
+    const rfq = await withTransaction(() => insertEmailRfq(input));
     return {
       created: true,
       rfq: {
@@ -376,7 +517,7 @@ export const ensureEmailRfq = async (
   }
 };
 
-const assertRfqOpen = (rfq: Rfq) => {
+export const assertRfqOpen = (rfq: Rfq) => {
   if (
     rfq.status === RFQ_STATUSES.COMPLETED ||
     rfq.status === RFQ_STATUSES.CLOSED
@@ -389,20 +530,43 @@ const assertRfqOpen = (rfq: Rfq) => {
   }
 };
 
+const recordHeaderEdits = async (before: Rfq, after: Rfq, user: AuthUser) => {
+  const changes = HEADER_FIELDS.map(({ key }) => ({
+    key,
+    from: headerValue(before, key) || null,
+    to: headerValue(after, key) || null,
+  })).filter(({ from, to }) => from !== to);
+  if (!changes.length) return;
+  for (const { key, to } of changes) {
+    await markFieldCorrected({
+      rfqId: after.id,
+      lineItemId: null,
+      key,
+      value: to,
+      userId: user.sub,
+    });
+    if (to) await closeClarification(after.id, null, key, user.sub);
+  }
+  await audit(after.id, AUDIT_ACTIONS.RFQ_HEADER_UPDATED, user.sub, { changes });
+};
+
 export const updateRfqForm = async (
   rfqId: number,
   input: RfqHeaderInput,
   user: AuthUser,
 ): Promise<RfqDetail> => {
-  assertRfqOpen(await requireAccessibleRfq(rfqId, user));
+  const before = await requireAccessibleRfq(rfqId, user);
+  assertRfqOpen(before);
   if (!input.buyerEmail.trim()) {
     throw AppError(HTTP_STATUS.BAD_REQUEST, "Buyer email is required.", {
       code: "BUYER_EMAIL_REQUIRED",
     });
   }
-  const updated = await saveRfqOrThrowUnique(() =>
-    updateRfqHeader(rfqId, input),
-  );
+  const updated = await saveRfqOrThrowUnique(async () => {
+    const saved = await updateRfqHeader(rfqId, input);
+    if (saved) await recordHeaderEdits(before, saved, user);
+    return saved;
+  });
   if (!updated) {
     throw AppError(HTTP_STATUS.NOT_FOUND, "RFQ not found.", {
       code: "RFQ_NOT_FOUND",
@@ -429,7 +593,10 @@ export const setRfqOutcome = async (
       { code: "RFQ_NOT_READY" },
     );
   }
-  await updateRfqStatus(rfqId, status);
+  await withTransaction(async () => {
+    await stopSourcing(rfqId, "The RFQ was closed.", user);
+    await updateRfqStatus(rfqId, status, user.sub);
+  });
   return requireDetail(rfqId);
 };
 
@@ -558,10 +725,11 @@ const fillMissingItemNumbers = async (rfqId: number, invent = false) => {
     const next = invent ? nextUnusedItemNumber(used) : "";
     if (!next) continue;
     used.push(next);
-    await updateLineItemRow(rfqId, item.id, {
+    const numbered = await updateLineItemRow(rfqId, item.id, {
       ...toLineItemInput(item),
       customerItemNumber: next,
     });
+    if (numbered) await recordSystemItemNumber(numbered);
   }
 };
 
@@ -576,6 +744,72 @@ const withCleanExtraFields = async (
     extraFields: cleanExtraFields(await fieldsForRfq(rfq), input.extraFields),
   };
 };
+
+const auditLine = (
+  line: Pick<RfqLineItem, "id" | "rfqId" | "customerItemNumber">,
+  action: AuditAction,
+  user: AuthUser,
+  data: Record<string, unknown> = {},
+) =>
+  recordAudit({
+    actorId: user.sub,
+    action,
+    entityType: AUDIT_ENTITIES.LINE_ITEM,
+    entityId: line.id,
+    rfqId: line.rfqId,
+    data: { customerItemNumber: line.customerItemNumber, ...data },
+  });
+
+/**
+ * A line may change until it is in a sent enquiry; after that suppliers are
+ * quoting on it. Lines of a document that is being read are locked too.
+ */
+const requireChangeableLine = async (rfq: Rfq, lineItemId: number) => {
+  if (rfqDocumentsLocked(rfq.status) && !inSupplierStage(rfq)) {
+    throw AppError(
+      HTTP_STATUS.BAD_REQUEST,
+      "Line items cannot be changed after enquiries are sent.",
+      { code: "RFQ_LINE_ITEMS_LOCKED" },
+    );
+  }
+  const detail = await requireDetail(rfq.id);
+  const line = detail.lineItems.find((row) => row.id === lineItemId);
+  if (!line) {
+    throw AppError(HTTP_STATUS.NOT_FOUND, "Line item not found.", {
+      code: "LINE_ITEM_NOT_FOUND",
+    });
+  }
+  const optionIds = new Set(
+    detail.lineItems
+      .filter((row) => row.id === lineItemId || row.parentLineId === lineItemId)
+      .map((row) => row.id),
+  );
+  if (
+    detail.enquiries.some(
+      (enquiry) =>
+        enquiry.status === ENQUIRY_STATUSES.SENT &&
+        enquiry.items.some((item) => optionIds.has(item.lineItemId)),
+    )
+  ) {
+    throw AppError(
+      HTTP_STATUS.BAD_REQUEST,
+      "This line was already sent to a supplier.",
+      { code: "LINE_ITEM_ALREADY_SENT" },
+    );
+  }
+  assertNotBeingRead(line, detail.documents);
+  return { detail, line, optionIds };
+};
+
+const inSupplierStage = (rfq: Rfq) =>
+  rfq.status === RFQ_STATUSES.SUPPLIER_IDENTIFICATION ||
+  rfq.status === RFQ_STATUSES.SUPPLIER_ENQUIRY;
+
+const WAITING_FOR_LINES: string[] = [
+  RFQ_STATUSES.NEW,
+  RFQ_STATUSES.UNASSIGNED,
+  RFQ_STATUSES.ASSIGNED,
+];
 
 export const addLineItem = async (
   rfqId: number,
@@ -592,7 +826,19 @@ export const addLineItem = async (
   }
   requireSavedLineItem(input);
   const cleaned = await withCleanExtraFields(rfq, input);
-  const created = await insertLineItem(rfqId, await withItemNumber(rfqId, cleaned));
+  const created = await withTransaction(async () => {
+    await ensureRfqTemplate(rfq);
+    const line = await insertLineItem(rfqId, await withItemNumber(rfqId, cleaned));
+    // Typed lines need no reading, so an RFQ without documents goes to review.
+    if (WAITING_FOR_LINES.includes(rfq.status)) {
+      await updateRfqStatus(rfqId, RFQ_STATUSES.REVIEW, user.sub);
+    }
+    await recordTypedLine(line, user.sub);
+    await auditLine(line, AUDIT_ACTIONS.LINE_ADDED, user, {
+      values: lineFieldValues(line),
+    });
+    return line;
+  });
   try {
     await insertRfqActivity({
       rfqId,
@@ -619,17 +865,40 @@ export const saveLineItem = async (
 ): Promise<RfqLineItem> => {
   const rfq = await requireAccessibleRfq(rfqId, user);
   requireSavedLineItem(input);
+  const { line } = await requireChangeableLine(rfq, lineItemId);
   const cleaned = await withCleanExtraFields(rfq, input);
-  const updated = await updateLineItemRow(
-    rfqId,
-    lineItemId,
-    await withItemNumber(rfqId, cleaned, lineItemId),
-  );
-  if (!updated) {
-    throw AppError(HTTP_STATUS.NOT_FOUND, "Line item not found.", {
-      code: "LINE_ITEM_NOT_FOUND",
-    });
-  }
+  const updated = await withTransaction(async () => {
+    const saved = await updateLineItemRow(
+      rfqId,
+      lineItemId,
+      await withItemNumber(rfqId, cleaned, lineItemId),
+    );
+    if (!saved) {
+      throw AppError(HTTP_STATUS.NOT_FOUND, "Line item not found.", {
+        code: "LINE_ITEM_NOT_FOUND",
+      });
+    }
+    if (rfqDocumentsLocked(rfq.status)) {
+      assertUsableQuantity(saved.quantity);
+      const [blocked] = linesNotReady(
+        [saved],
+        await fieldsForRfq(rfq),
+        await listFieldEvidence(rfqId),
+      );
+      if (blocked?.missing.length) {
+        throw AppError(
+          HTTP_STATUS.BAD_REQUEST,
+          `${blocked.missing.join(", ")} cannot be empty once sourcing has started.`,
+          { code: "REQUIRED_FIELDS_MISSING" },
+        );
+      }
+    }
+    for (const change of await recordLineEdits(line, saved, user.sub)) {
+      await auditLine(saved, AUDIT_ACTIONS.FIELD_CORRECTED, user, change);
+    }
+    if (inSupplierStage(rfq)) await refreshAfterChange(rfqId, user.sub);
+    return saved;
+  });
   try {
     await insertRfqActivity({
       rfqId,
@@ -653,13 +922,15 @@ export const removeLineItem = async (
   lineItemId: number,
   user: AuthUser,
 ): Promise<void> => {
-  await requireAccessibleRfq(rfqId, user);
-  const deleted = await deleteLineItemRow(rfqId, lineItemId);
-  if (!deleted) {
-    throw AppError(HTTP_STATUS.NOT_FOUND, "Line item not found.", {
-      code: "LINE_ITEM_NOT_FOUND",
+  const rfq = await requireAccessibleRfq(rfqId, user);
+  const { line } = await requireChangeableLine(rfq, lineItemId);
+  await withTransaction(async () => {
+    await deleteLineItemRow(rfqId, lineItemId);
+    await auditLine(line, AUDIT_ACTIONS.LINE_DELETED, user, {
+      values: lineFieldValues(line),
     });
-  }
+    if (inSupplierStage(rfq)) await refreshAfterChange(rfqId, user.sub);
+  });
   await revertEmptyRfq(rfqId);
   try {
     await insertRfqActivity({
@@ -692,39 +963,24 @@ export const setRfqLineItemActive = async (
   user: AuthUser,
 ): Promise<RfqDetail> => {
   const rfq = await requireAccessibleRfq(rfqId, user);
-  const inSupplierStage =
-    rfq.status === RFQ_STATUSES.SUPPLIER_IDENTIFICATION ||
-    rfq.status === RFQ_STATUSES.SUPPLIER_ENQUIRY;
-  if (rfqDocumentsLocked(rfq.status) && !inSupplierStage) {
-    throw AppError(
-      HTTP_STATUS.BAD_REQUEST,
-      "Line items cannot be switched after enquiries are sent.",
-      { code: "RFQ_LINE_ITEMS_LOCKED" },
-    );
-  }
-  const detail = await requireDetail(rfqId);
-  const line = detail.lineItems.find((row) => row.id === lineItemId);
-  if (!line) {
-    throw AppError(HTTP_STATUS.NOT_FOUND, "Line item not found.", {
-      code: "LINE_ITEM_NOT_FOUND",
-    });
-  }
-  const optionIds = new Set(
-    detail.lineItems
-      .filter((row) => row.id === lineItemId || row.parentLineId === lineItemId)
-      .map((row) => row.id),
+  const { detail, line, optionIds } = await requireChangeableLine(
+    rfq,
+    lineItemId,
   );
-  const alreadySent = detail.enquiries.some(
-    (enquiry) =>
-      enquiry.status === ENQUIRY_STATUSES.SENT &&
-      enquiry.items.some((item) => optionIds.has(item.lineItemId)),
-  );
-  if (alreadySent) {
-    throw AppError(
-      HTTP_STATUS.BAD_REQUEST,
-      "This line was already sent to a supplier.",
-      { code: "LINE_ITEM_ALREADY_SENT" },
+  // Past the gate, a reactivated line has to pass it too.
+  if (input.isActive && inSupplierStage(rfq)) {
+    const [blocked] = linesNotReady(
+      detail.lineItems.filter((row) => optionIds.has(row.id)),
+      await fieldsForRfq(rfq),
+      await listFieldEvidence(rfqId),
     );
+    if (blocked) {
+      throw AppError(
+        HTTP_STATUS.BAD_REQUEST,
+        `Line ${line.customerItemNumber} has mandatory fields that were not verified: ${[...blocked.missing, ...blocked.unverified].join(", ")}.`,
+        { code: "REQUIRED_FIELDS_UNVERIFIED" },
+      );
+    }
   }
 
   const reason = (input.reason ?? "").trim().toUpperCase();
@@ -732,13 +988,26 @@ export const setRfqLineItemActive = async (
     ? ""
     : USER_INACTIVE_REASONS.find((value) => value === reason) ??
       LINE_ITEM_INACTIVE_REASONS.MANUAL;
-  const changed = await setLineItemActive(
-    rfqId,
-    lineItemId,
-    input.isActive,
-    inactiveReason,
-    user.sub,
-  );
+  const changed = await withTransaction(async () => {
+    const count = await setLineItemActive(
+      rfqId,
+      lineItemId,
+      input.isActive,
+      inactiveReason,
+      user.sub,
+    );
+    if (count) {
+      await auditLine(
+        line,
+        input.isActive
+          ? AUDIT_ACTIONS.LINE_ACTIVATED
+          : AUDIT_ACTIONS.LINE_DEACTIVATED,
+        user,
+        { reason: inactiveReason },
+      );
+    }
+    return count;
+  });
   if (!changed) return detail;
 
   try {
@@ -758,7 +1027,7 @@ export const setRfqLineItemActive = async (
   }
 
   if (
-    inSupplierStage &&
+    inSupplierStage(rfq) &&
     rfq.productMatchingStatus === PRODUCT_MATCHING_JOB_STATUSES.COMPLETED
   ) {
     if (input.isActive) {
@@ -773,15 +1042,26 @@ export const setRfqLineItemActive = async (
         await matchLineSuppliers({ ...row, productMatches }, rfq.templateFields);
       }
     }
-    await refreshEnquiriesAfterSupplierChange(rfqId);
+    await refreshAfterChange(rfqId, user.sub);
   }
   return requireDetail(rfqId);
 };
 
-export const removeRfq = async (rfqId: number): Promise<void> => {
-  await requireRfq(rfqId);
+export const removeRfq = async (
+  rfqId: number,
+  user: AuthUser,
+): Promise<void> => {
+  const rfq = await requireRfq(rfqId);
   const documents = await listRfqDocuments(rfqId);
-  const deleted = await deleteRfqRow(rfqId);
+  const deleted = await withTransaction(async () => {
+    await stopSourcing(rfqId, "The RFQ was deleted.", user);
+    await audit(rfqId, AUDIT_ACTIONS.RFQ_DELETED, user.sub, {
+      internalId: rfq.internalId,
+      customerRfqNumber: rfq.customerRfqNumber,
+      status: rfq.status,
+    });
+    return deleteRfqRow(rfqId);
+  });
   if (!deleted) {
     throw AppError(HTTP_STATUS.NOT_FOUND, "RFQ not found.", {
       code: "RFQ_NOT_FOUND",
@@ -799,10 +1079,16 @@ const rowMatchKey = (item: {
   partNumber: string;
 }) => lineItemMatchKey({ ...item, customerItemNumber: "" });
 
-const persistExtractedLines = async (
+const persistExtractedLines = (
   rfqId: number,
   documentId: number,
-  items: RfqLineItemInput[],
+  items: ExtractedLineItem[],
+) => withTransaction(() => saveExtractedLines(rfqId, documentId, items));
+
+const saveExtractedLines = async (
+  rfqId: number,
+  documentId: number,
+  items: ExtractedLineItem[],
 ) => {
   const existingDoc = await findRfqDocument(rfqId, documentId);
   if (!existingDoc) return;
@@ -823,12 +1109,16 @@ const persistExtractedLines = async (
   };
 
   for (const item of items) {
-    if (!(await findRfqDocument(rfqId, documentId))) return;
     const found = item.customerItemNumber.trim()
       ? byKey.get(lineItemMatchKey(item))
       : byRow.get(rowMatchKey(item));
     if (found) {
-      const merged = mergeLineItemFields(found, item);
+      const evidence = await listFieldEvidence(rfqId, [found.id]);
+      const merged = keepReviewedValues(
+        found,
+        mergeLineItemFields(found, item),
+        evidence,
+      );
       if (!merged.customerItemNumber.trim()) {
         merged.customerItemNumber = nextUnusedItemNumber(used);
         used.push(merged.customerItemNumber);
@@ -851,7 +1141,10 @@ const persistExtractedLines = async (
         merged.customerItemNumber !== found.customerItemNumber;
       if (!changed) continue;
       const updated = await updateLineItemRow(rfqId, found.id, merged);
-      if (updated) remember(updated);
+      if (updated) {
+        remember(updated);
+        await recordReadLine(updated, item, existingDoc, evidence);
+      }
       continue;
     }
     const numbered = item.customerItemNumber.trim()
@@ -863,14 +1156,7 @@ const persistExtractedLines = async (
     if (numbered.customerItemNumber) used.push(numbered.customerItemNumber);
     const created = await insertLineItem(rfqId, numbered, false, documentId);
     remember(created);
-  }
-};
-
-const unlinkStoredFile = async (filePath: string) => {
-  try {
-    await fs.unlink(filePath);
-  } catch {
-    // File may already be gone.
+    await recordReadLine(created, item, existingDoc, []);
   }
 };
 
@@ -925,15 +1211,6 @@ const refreshRfqAfterDocuments = async (rfqId: number) => {
   }
 };
 
-const fileSha256 = async (filePath: string) => {
-  try {
-    return createHash("sha256")
-      .update(await fs.readFile(filePath))
-      .digest("hex");
-  } catch {
-    return "";
-  }
-};
 
 /**
  * Newest document wins: when this document's lines repeat lines from
@@ -1004,17 +1281,19 @@ const buyerEmailValue = (value: unknown) => {
 
 /**
  * Read RFQ-level fields from a finished document, store them, and fill any
- * empty header boxes. Never fails the document: errors are only logged.
+ * empty header boxes. Never fails the document: a failure is a warning on it.
  */
 const applyHeaderFields = async (
   rfqId: number,
-  documentId: number,
+  document: RfqDocument,
   file: { path: string; originalName: string },
-) => {
+): Promise<string[]> => {
+  const documentId = document.id;
   try {
-    const { fields, usage } = await extractRfqHeaderFields(
+    const { fields, sources, usage } = await extractRfqHeaderFields(
       file.path,
       file.originalName,
+      rfqId,
     );
     if (usage.inputTokens || usage.outputTokens) {
       await noteRfqActivity(
@@ -1026,8 +1305,18 @@ const applyHeaderFields = async (
         { documentId, fields: Object.keys(fields) },
       );
     }
-    if (!Object.keys(fields).length) return;
-    await mergeRfqHeaderFields(rfqId, fields);
+    if (!Object.keys(fields).length) return [];
+    const reviewed = new Set(
+      (await listFieldEvidence(rfqId))
+        .filter((row) => row.lineItemId === null && isReviewed(row))
+        .map((row) => row.key),
+    );
+    await mergeRfqHeaderFields(
+      rfqId,
+      Object.fromEntries(
+        Object.entries(fields).filter(([key]) => !reviewed.has(key)),
+      ),
+    );
 
     const closing = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?/.exec(
       textValue(fields.closing_datetime),
@@ -1043,42 +1332,81 @@ const applyHeaderFields = async (
     for (const [column, value] of fills) {
       if (!value) continue;
       try {
-        await fillEmptyRfqColumn(rfqId, column, value);
+        await withTransaction(() => fillEmptyRfqColumn(rfqId, column, value));
       } catch (error) {
         // An RFQ number already used by another RFQ stays only in header_fields.
         console.warn(`Header fill skipped for ${column}.`, (error as Error).message);
       }
     }
+    // Only values now in use get evidence; a column filled earlier keeps its own.
+    const rfq = await findRfqById(rfqId);
+    if (!rfq) return [];
+    await saveReadEvidence(
+      rfqId,
+      null,
+      sources.flatMap((source) => {
+        const value = headerValue(rfq, source.key);
+        const read = textValue(fields[source.key]);
+        const inUse = hasOwnColumn(source.key)
+          ? value === read.replace("T", " ")
+          : Boolean(value);
+        return inUse
+          ? [{ ...source, value, documentId, documentVersion: document.version }]
+          : [];
+      }),
+    );
+    return [];
   } catch (error) {
     console.error("RFQ header extraction failed.", error);
+    return ["The RFQ header fields could not be read from this document."];
   }
 };
 
-const discardFailedDocument = async (
+const EXTRACTION_FAILED_MESSAGE =
+  "The document could not be read. Try again, or enter the lines by hand.";
+
+/** Lines from a failed run would look complete, so they are removed. */
+const failDocument = async (
   rfqId: number,
   documentId: number,
-  filePath: string,
-) => {
-  await deleteRfqDocumentRow(rfqId, documentId);
-  await unlinkStoredFile(filePath);
-};
+  message: string,
+) =>
+  withTransaction(async () => {
+    await deleteDocumentLineItems(rfqId, documentId);
+    await failDocumentExtraction(rfqId, documentId, message);
+    await recordAudit({
+      actorId: null,
+      action: AUDIT_ACTIONS.DOCUMENT_EXTRACTION_FAILED,
+      entityType: AUDIT_ENTITIES.DOCUMENT,
+      entityId: documentId,
+      rfqId,
+      data: { message },
+    });
+  });
 
-const runDocumentExtraction = async (
+/**
+ * Reads one document into lines and header fields. Returns false when it
+ * failed or was deleted meanwhile; a failed document stays and can be retried.
+ */
+const readDocument = async (
   rfqId: number,
   documentId: number,
   file: { path: string; originalName: string },
-) => {
+): Promise<boolean> => {
   const usage = emptyTokenUsage();
   try {
-    await extractLineItemsFromFile(
+    const report = await extractLineItemsFromFile(
       file.path,
       file.originalName,
       (items) => persistExtractedLines(rfqId, documentId, items),
       (percent) => updateDocumentExtractionProgress(rfqId, documentId, percent),
       usage,
       await templateFieldsFor(rfqId),
+      rfqId,
     );
-    if (!(await findRfqDocument(rfqId, documentId))) return;
+    const document = await findRfqDocument(rfqId, documentId);
+    if (!document) return false;
+    const headerWarnings = await applyHeaderFields(rfqId, document, file);
     await updateDocumentExtractionProgress(
       rfqId,
       documentId,
@@ -1086,15 +1414,37 @@ const runDocumentExtraction = async (
       usage,
       file.originalName,
     );
-    await fillMissingItemNumbers(rfqId, true);
-    await updateDocumentExtractionStatus(
-      rfqId,
-      documentId,
-      DOCUMENT_EXTRACTION_STATUSES.COMPLETED,
-    );
-    await supersedeForDocument(rfqId, documentId);
-    await applyHeaderFields(rfqId, documentId, file);
-    await refreshRfqAfterDocuments(rfqId);
+    const lineCount = document.extractedLineCount;
+    const { statedLineCount } = report;
+    await withTransaction(async () => {
+      await saveExtractionReport(rfqId, documentId, {
+        expectedLineCount: statedLineCount,
+        warnings: [
+          ...(lineCount ? [] : ["No line items were found in this document."]),
+          ...(statedLineCount !== null && statedLineCount !== lineCount
+            ? [
+                `The document states ${statedLineCount} line item(s), but ${lineCount} were found.`,
+              ]
+            : []),
+          ...report.warnings,
+          ...headerWarnings,
+        ],
+      });
+      await updateDocumentExtractionStatus(
+        rfqId,
+        documentId,
+        DOCUMENT_EXTRACTION_STATUSES.COMPLETED,
+      );
+      await recordAudit({
+        actorId: null,
+        action: AUDIT_ACTIONS.DOCUMENT_EXTRACTED,
+        entityType: AUDIT_ENTITIES.DOCUMENT,
+        entityId: documentId,
+        rfqId,
+        data: { fileName: document.fileName, lineCount, statedLineCount },
+      });
+    });
+    return true;
   } catch (error) {
     console.error("Line item extraction failed.", error);
     if (usage.inputTokens > 0 || usage.outputTokens > 0) {
@@ -1107,8 +1457,34 @@ const runDocumentExtraction = async (
         { documentId },
       );
     }
-    await discardFailedDocument(rfqId, documentId, file.path);
-    await refreshRfqAfterDocuments(rfqId);
+    if (await findRfqDocument(rfqId, documentId)) {
+      await failDocument(rfqId, documentId, EXTRACTION_FAILED_MESSAGE);
+    }
+    return false;
+  }
+};
+
+/** Item numbers, status and clarifications once a document (or group) is done. */
+const finishExtraction = async (rfqId: number) => {
+  await fillMissingItemNumbers(rfqId, true);
+  const rfq = await findRfqById(rfqId);
+  if (rfq) await requestMissingFields(rfq);
+  await refreshRfqAfterDocuments(rfqId);
+};
+
+/** Runs in the background: nobody waits for it, so errors end up in the log. */
+const runDocumentExtraction = async (
+  rfqId: number,
+  documentId: number,
+  file: { path: string; originalName: string },
+) => {
+  try {
+    if (await readDocument(rfqId, documentId, file)) {
+      await supersedeForDocument(rfqId, documentId);
+    }
+    await finishExtraction(rfqId);
+  } catch (error) {
+    console.error(`Finishing document ${documentId} failed.`, error);
   }
 };
 
@@ -1133,7 +1509,11 @@ export const resumeInterruptedExtractions = async (): Promise<{
       .then(() => true)
       .catch(() => false);
     if (!exists) {
-      await discardFailedDocument(doc.rfqId, doc.id, filePath);
+      await failDocument(
+        doc.rfqId,
+        doc.id,
+        "The stored file is missing. Upload it again.",
+      );
       await refreshRfqAfterDocuments(doc.rfqId);
       failed += 1;
       continue;
@@ -1149,6 +1529,115 @@ export const resumeInterruptedExtractions = async (): Promise<{
     resumed += 1;
   }
   return { resumed, failed };
+};
+
+/** Saves an uploaded file on the RFQ, ready to be read. */
+const saveUploadedDocument = async (
+  rfqId: number,
+  file: { originalName: string; storedName: string; mimeType: string; path: string },
+  user: AuthUser,
+  options: { documentType?: string; groupId?: string; groupName?: string } = {},
+): Promise<RfqDocument> => {
+  const fileHash = await fileSha256(file.path);
+  return withTransaction(async () => {
+    const document = await insertRfqDocument({
+      rfqId,
+      fileName: file.originalName,
+      storedName: file.storedName,
+      mimeType: file.mimeType,
+      documentType: documentTypeFromFile(file.originalName, file.mimeType),
+      uploadedBy: user.sub,
+      isDraft: false,
+      extractionStatus: DOCUMENT_EXTRACTION_STATUSES.RUNNING,
+      fileHash,
+      ...options,
+    });
+    await auditDocument(document, AUDIT_ACTIONS.DOCUMENT_ADDED, user.sub);
+    return {
+      ...document,
+      duplicateOfDocumentId: await noteRepeatUpload(rfqId, document, user),
+    };
+  });
+};
+
+export const auditDocument = (
+  document: RfqDocument,
+  action: AuditAction,
+  actorId: number | null,
+) =>
+  recordAudit({
+    actorId,
+    action,
+    entityType: AUDIT_ENTITIES.DOCUMENT,
+    entityId: document.id,
+    rfqId: document.rfqId,
+    data: {
+      fileName: document.fileName,
+      version: document.version,
+      hash: document.fileHash,
+    },
+  });
+
+/** Starts reading documents already saved as RUNNING; returns at once. */
+export const startExtraction = async (
+  rfqId: number,
+  documents: RfqDocument[],
+  actorId: number | null,
+) => {
+  await updateRfqStatus(rfqId, RFQ_STATUSES.EXTRACTION, actorId);
+  await updateRfqProductMatchingStatus(rfqId, PRODUCT_MATCHING_JOB_STATUSES.NONE);
+  documents.forEach((document) => {
+    const file = {
+      path: storedFilePath(document.storedName),
+      originalName: document.fileName,
+    };
+    if (document.groupId) {
+      void runGroupDocumentExtraction(rfqId, document.id, document.groupId, file);
+    } else {
+      void runDocumentExtraction(rfqId, document.id, file);
+    }
+  });
+};
+
+/** Reads a document that failed, or that was kept without being read. */
+export const extractRfqDocument = async (
+  rfqId: number,
+  documentId: number,
+  user: AuthUser,
+): Promise<RfqDetail> => {
+  const rfq = await requireAccessibleRfq(rfqId, user);
+  if (rfqDocumentsLocked(rfq.status)) {
+    throw AppError(
+      HTTP_STATUS.BAD_REQUEST,
+      "Documents cannot be read after matching has started.",
+      { code: "RFQ_DOCUMENTS_LOCKED" },
+    );
+  }
+  const document = await findRfqDocument(rfqId, documentId);
+  if (!document) {
+    throw AppError(HTTP_STATUS.NOT_FOUND, "Document not found.", {
+      code: "DOCUMENT_NOT_FOUND",
+    });
+  }
+  if (
+    document.extractionStatus !== DOCUMENT_EXTRACTION_STATUSES.FAILED &&
+    document.extractionStatus !== DOCUMENT_EXTRACTION_STATUSES.NOT_STARTED
+  ) {
+    throw AppError(
+      HTTP_STATUS.CONFLICT,
+      "This document was already read, or is being read now.",
+      { code: "DOCUMENT_ALREADY_READ" },
+    );
+  }
+  await ensureRfqTemplate(rfq);
+  await withTransaction(async () => {
+    await deleteDocumentLineItems(rfqId, documentId);
+    await resetDocumentForRerun(rfqId, documentId);
+    if (document.groupId) await resetGroupMerge(document.groupId);
+    await auditDocument(document, AUDIT_ACTIONS.DOCUMENT_EXTRACTION_STARTED, user.sub);
+  });
+  await startExtraction(rfqId, [document], user.sub);
+  return requireDetail(rfqId);
 };
 
 export const addRfqDocument = async (
@@ -1179,28 +1668,9 @@ export const addRfqDocument = async (
     );
   }
   await ensureRfqTemplate(rfq);
-  const document = await insertRfqDocument({
-    rfqId,
-    fileName: file.originalName,
-    storedName: file.storedName,
-    mimeType: file.mimeType,
-    documentType: documentTypeFromFile(file.originalName, file.mimeType),
-    uploadedBy: user.sub,
-    isDraft: false,
-    extractionStatus: DOCUMENT_EXTRACTION_STATUSES.RUNNING,
-    fileHash: await fileSha256(file.path),
-  });
-  const duplicateOf = await noteRepeatUpload(rfqId, document, user);
-  await updateRfqStatus(rfqId, RFQ_STATUSES.EXTRACTION);
-  await updateRfqProductMatchingStatus(
-    rfqId,
-    PRODUCT_MATCHING_JOB_STATUSES.NONE,
-  );
-  void runDocumentExtraction(rfqId, document.id, {
-    path: file.path,
-    originalName: file.originalName,
-  });
-  return { ...document, duplicateOfDocumentId: duplicateOf };
+  const document = await saveUploadedDocument(rfqId, file, user);
+  await startExtraction(rfqId, [document], user.sub);
+  return document;
 };
 
 /** Same file already on this RFQ: its lines will be superseded after extraction. */
@@ -1249,34 +1719,28 @@ export const addRfqEmailBody = async (
   if (existing.length === 0 && rfq.source === RFQ_SOURCES.MANUAL) {
     await updateRfqSource(rfqId, RFQ_SOURCES.EMAIL);
   }
-  await fs.mkdir(rfqDocumentUploadRoot, { recursive: true });
-  const storedName = `${Date.now()}-${Math.round(Math.random() * 1e9)}.txt`;
-  const filePath = path.join(rfqDocumentUploadRoot, storedName);
-  await fs.writeFile(filePath, body, "utf8");
+  const storedName = await storeFile(Buffer.from(body, "utf8"), ".txt");
   await ensureRfqTemplate(rfq);
-  const document = await insertRfqDocument({
+  const document = await saveUploadedDocument(
     rfqId,
-    fileName: "Email body.txt",
-    storedName,
-    mimeType: "text/plain",
-    documentType: "Email",
-    uploadedBy: user.sub,
-    isDraft: false,
-    extractionStatus: DOCUMENT_EXTRACTION_STATUSES.RUNNING,
-    fileHash: await fileSha256(filePath),
-  });
-  const duplicateOf = await noteRepeatUpload(rfqId, document, user);
-  await updateRfqStatus(rfqId, RFQ_STATUSES.EXTRACTION);
-  await updateRfqProductMatchingStatus(
-    rfqId,
-    PRODUCT_MATCHING_JOB_STATUSES.NONE,
+    {
+      originalName: EMAIL_BODY_DOCUMENT.fileName,
+      storedName,
+      mimeType: EMAIL_BODY_DOCUMENT.mimeType,
+      path: storedFilePath(storedName),
+    },
+    user,
+    { documentType: EMAIL_BODY_DOCUMENT.documentType },
   );
-  void runDocumentExtraction(rfqId, document.id, {
-    path: filePath,
-    originalName: "Email body.txt",
-  });
-  return { ...document, duplicateOfDocumentId: duplicateOf };
+  await startExtraction(rfqId, [document], user.sub);
+  return document;
 };
+
+export const EMAIL_BODY_DOCUMENT = {
+  fileName: "Email body.txt",
+  mimeType: "text/plain",
+  documentType: "Email",
+} as const;
 
 export const getRfqDocumentFile = async (
   rfqId: number,
@@ -1291,6 +1755,21 @@ export const getRfqDocumentFile = async (
     });
   }
   return document;
+};
+
+export const getRawEmailFile = async (
+  rfqId: number,
+  snapshotId: number,
+  user: AuthUser,
+) => {
+  await requireAccessibleRfq(rfqId, user);
+  const storedName = await findRawEmailFile(rfqId, snapshotId);
+  if (!storedName) {
+    throw AppError(HTTP_STATUS.NOT_FOUND, "The original email was not found.", {
+      code: "SOURCE_NOT_FOUND",
+    });
+  }
+  return storedName;
 };
 
 type GroupFile = {
@@ -1327,6 +1806,7 @@ const mergeGroupDocuments = async (
   rfqId: number,
   groupId: string,
 ): Promise<number | null> => {
+  if (!(await claimGroupMerge(groupId))) return null;
   const docs = await listDocumentsByGroup(groupId);
   const successDocs = docs.filter(
     (doc) => doc.extractionStatus === DOCUMENT_EXTRACTION_STATUSES.COMPLETED,
@@ -1337,15 +1817,14 @@ const mergeGroupDocuments = async (
   const allItems = await listLineItems(rfqId);
   const itemsByDoc = successDocs.map((doc) => ({
     doc,
-    items: allItems
-      .filter((item) => item.sourceDocumentId === doc.id)
-      .map(toLineItemInput),
+    items: allItems.filter((item) => item.sourceDocumentId === doc.id),
   }));
   const base = itemsByDoc.reduce((best, entry) =>
     entry.items.length > best.items.length ? entry : best,
   );
 
-  const merged: RfqLineItemInput[] = [...base.items];
+  // Base lines are updated in place, so what users reviewed on them is kept.
+  const merged: RfqLineItem[] = [...base.items];
   const unpaired: string[] = [];
   for (const entry of itemsByDoc) {
     if (entry === base) continue;
@@ -1353,32 +1832,32 @@ const mergeGroupDocuments = async (
       positionFallback: entry.items.length === base.items.length,
     });
     const paired = new Set(pairs.map((pair) => pair.newIndex));
-    pairs.forEach((pair) => {
+    for (const pair of pairs) {
       const item = entry.items[pair.newIndex];
       const target = merged[pair.oldIndex];
+      if (!item || !target) continue;
       // Base document values win for item number, quantity and maker.
-      if (item && target) merged[pair.oldIndex] = mergeLineItemFields(item, target);
-    });
-    entry.items.forEach((item, index) => {
-      if (paired.has(index)) return;
-      merged.push(item);
+      const updated = await updateLineItemRow(
+        rfqId,
+        target.id,
+        keepReviewedValues(
+          target,
+          mergeLineItemFields(item, target),
+          await listFieldEvidence(rfqId, [target.id]),
+        ),
+      );
+      if (!updated) continue;
+      merged[pair.oldIndex] = updated;
+      await recordMergedLine(updated, item.id);
+      await deleteLineItemRow(rfqId, item.id);
+    }
+    for (const [index, item] of entry.items.entries()) {
+      if (paired.has(index)) continue;
+      await setLineItemDocument(item.id, base.doc.id);
+      merged.push({ ...item, sourceDocumentId: base.doc.id });
       unpaired.push(
         `${entry.doc.fileName}: ${item.customerItemNumber || item.description.slice(0, UNPAIRED_PREVIEW_CHARS)}`,
       );
-    });
-  }
-
-  for (const [index, item] of merged.entries()) {
-    const numbered = item.customerItemNumber.trim()
-      ? item
-      : { ...item, customerItemNumber: String(index + 1) };
-    await insertLineItem(rfqId, numbered, false, base.doc.id);
-  }
-  for (const entry of itemsByDoc) {
-    for (const item of allItems.filter(
-      (row) => row.sourceDocumentId === entry.doc.id,
-    )) {
-      await deleteLineItemRow(rfqId, item.id);
     }
   }
   if (unpaired.length) {
@@ -1397,11 +1876,11 @@ const mergeGroupDocuments = async (
 /** Merge a finished group exactly once, then supersede older uploads. */
 const finishGroupIfComplete = async (rfqId: number, groupId: string) => {
   if (!(await isGroupExtractionComplete(groupId))) return;
-  if (!(await claimGroupMerge(groupId))) return;
-  const baseDocId = await mergeGroupDocuments(rfqId, groupId);
-  await fillMissingItemNumbers(rfqId, true);
+  const baseDocId = await withTransaction(() =>
+    mergeGroupDocuments(rfqId, groupId),
+  );
   if (baseDocId) await supersedeForDocument(rfqId, baseDocId);
-  await refreshRfqAfterDocuments(rfqId);
+  await finishExtraction(rfqId);
 };
 
 /**
@@ -1414,48 +1893,13 @@ const runGroupDocumentExtraction = async (
   groupId: string,
   file: { path: string; originalName: string },
 ) => {
-  const usage = emptyTokenUsage();
   try {
-    await extractLineItemsFromFile(
-      file.path,
-      file.originalName,
-      (items) => persistExtractedLines(rfqId, documentId, items),
-      (percent) => updateDocumentExtractionProgress(rfqId, documentId, percent),
-      usage,
-      await templateFieldsFor(rfqId),
-    );
-    if (!(await findRfqDocument(rfqId, documentId))) return;
-    await updateDocumentExtractionProgress(
-      rfqId,
-      documentId,
-      100,
-      usage,
-      file.originalName,
-    );
-    await updateDocumentExtractionStatus(
-      rfqId,
-      documentId,
-      DOCUMENT_EXTRACTION_STATUSES.COMPLETED,
-    );
-    await applyHeaderFields(rfqId, documentId, file);
-    await finishGroupIfComplete(rfqId, groupId);
-  } catch (error) {
-    console.error("Group document extraction failed.", error);
-    if (usage.inputTokens > 0 || usage.outputTokens > 0) {
-      await noteRfqActivity(
-        rfqId,
-        RFQ_ACTIVITY_TYPES.DOCUMENT_EXTRACTION_FAILED,
-        file.originalName,
-        null,
-        usage,
-        { documentId },
-      );
-    }
-    await discardFailedDocument(rfqId, documentId, file.path);
-
-    // The rest of the group may already be done; merge without this doc.
+    await readDocument(rfqId, documentId, file);
+    // A failed document counts as done: the group is merged without it.
     await finishGroupIfComplete(rfqId, groupId);
     await refreshRfqAfterDocuments(rfqId);
+  } catch (error) {
+    console.error(`Finishing group document ${documentId} failed.`, error);
   }
 };
 
@@ -1506,41 +1950,12 @@ export const addRfqDocumentGroup = async (
 
   // Insert all documents with same groupId
   for (const file of files) {
-    const document = await insertRfqDocument({
-      rfqId,
-      fileName: file.originalName,
-      storedName: file.storedName,
-      mimeType: file.mimeType,
-      documentType: documentTypeFromFile(file.originalName, file.mimeType),
-      uploadedBy: user.sub,
-      isDraft: false,
-      extractionStatus: DOCUMENT_EXTRACTION_STATUSES.RUNNING,
-      groupId,
-      groupName,
-      fileHash: await fileSha256(file.path),
-    });
-    const duplicateOf = await noteRepeatUpload(rfqId, document, user);
-    documents.push({ ...document, duplicateOfDocumentId: duplicateOf });
+    documents.push(
+      await saveUploadedDocument(rfqId, file, user, { groupId, groupName }),
+    );
   }
 
-  await updateRfqStatus(rfqId, RFQ_STATUSES.EXTRACTION);
-  await updateRfqProductMatchingStatus(
-    rfqId,
-    PRODUCT_MATCHING_JOB_STATUSES.NONE,
-  );
-
-  // Start extraction for all documents
-  for (let i = 0; i < files.length; i += 1) {
-    const file = files[i];
-    const doc = documents[i];
-    if (file && doc) {
-      void runGroupDocumentExtraction(rfqId, doc.id, groupId, {
-        path: file.path,
-        originalName: file.originalName,
-      });
-    }
-  }
-
+  await startExtraction(rfqId, documents, user.sub);
   return documents;
 };
 
@@ -1574,7 +1989,12 @@ export const removeRfqDocumentGroup = async (
     await unlinkStoredFile(filePath);
   }
 
-  const result = await deleteDocumentGroup(rfqId, groupId);
+  const result = await withTransaction(async () => {
+    for (const doc of docs) {
+      await auditDocument(doc, AUDIT_ACTIONS.DOCUMENT_DELETED, user.sub);
+    }
+    return deleteDocumentGroup(rfqId, groupId);
+  });
   await refreshRfqAfterDocuments(rfqId);
   return result;
 };
@@ -1632,7 +2052,9 @@ export const chooseRfqTemplate = async (
   }
   const template = await requireActiveTemplate(input.templateId);
   const documents = (await listRfqDocuments(rfqId)).filter(
-    (doc) => !doc.isDraft,
+    (doc) =>
+      !doc.isDraft &&
+      doc.extractionStatus !== DOCUMENT_EXTRACTION_STATUSES.NOT_STARTED,
   );
   if (
     documents.some(
@@ -1658,7 +2080,14 @@ export const chooseRfqTemplate = async (
       },
     );
   }
-  await setRfqTemplateRow(rfqId, template.id, template.fields);
+  await withTransaction(async () => {
+    await setRfqTemplateRow(rfqId, template.id, template.fields);
+    await audit(rfqId, AUDIT_ACTIONS.RFQ_TEMPLATE_CHANGED, user.sub, {
+      templateId: template.id,
+      templateName: template.name,
+      reextract: extracted && input.reextract,
+    });
+  });
   try {
     await insertRfqActivity({
       rfqId,
@@ -1692,13 +2121,7 @@ export const startRfqProductMatching = async (
       await listActiveLineItems(rfqId),
       rfq.templateFields,
     );
-    const matched = await listActiveLineItems(rfqId);
-    const enquiries = await refreshVendorEnquiryPacks(matched, rfqId);
-    if (
-      enquiries.some((enquiry) => enquiry.status === ENQUIRY_STATUSES.DRAFT)
-    ) {
-      await updateRfqStatus(rfqId, RFQ_STATUSES.SUPPLIER_ENQUIRY);
-    }
+    await refreshAfterChange(rfqId, user.sub);
     return requireDetail(rfqId);
   }
   if (rfq.status !== RFQ_STATUSES.REVIEW) {
@@ -1711,35 +2134,58 @@ export const startRfqProductMatching = async (
   if (rfq.productMatchingStatus === PRODUCT_MATCHING_JOB_STATUSES.RUNNING) {
     return requireDetail(rfqId);
   }
-  const items = await listActiveLineItems(rfqId);
-  if (!items.length) {
+  if (!rfq.assignedUserId) {
     throw AppError(
       HTTP_STATUS.BAD_REQUEST,
-      "Add or activate line items before starting matching.",
-      { code: "LINE_ITEMS_REQUIRED" },
+      "Assign a user before starting matching.",
+      { code: "RFQ_NOT_ASSIGNED" },
     );
   }
-  const fields = await fieldsForRfq(rfq);
-  const incomplete = items
-    .map((line) => ({
-      lineItemId: line.id,
-      customerItemNumber: line.customerItemNumber,
-      missing: missingRequiredFields(line, fields),
-    }))
-    .filter((line) => line.missing.length);
-  if (incomplete.length) {
-    throw AppError(
-      HTTP_STATUS.BAD_REQUEST,
-      `${incomplete.length} line item(s) are missing required fields.`,
-      { code: "REQUIRED_FIELDS_MISSING", details: { lines: incomplete } },
+  const splitItems = await withTransaction(async () => {
+    const items = await listActiveLineItems(rfqId);
+    if (!items.length) {
+      throw AppError(
+        HTTP_STATUS.BAD_REQUEST,
+        "Add or activate line items before starting matching.",
+        { code: "LINE_ITEMS_REQUIRED" },
+      );
+    }
+    const blocked = linesNotReady(
+      items,
+      await fieldsForRfq(rfq),
+      await listFieldEvidence(rfqId),
     );
-  }
-  const splitItems = await splitMultiMakerLines(rfqId);
-  await updateRfqStatus(rfqId, RFQ_STATUSES.SUPPLIER_IDENTIFICATION);
-  await updateRfqProductMatchingStatus(
-    rfqId,
-    PRODUCT_MATCHING_JOB_STATUSES.RUNNING,
-  );
+    const incomplete = blocked.filter((line) => line.missing.length);
+    if (incomplete.length) {
+      throw AppError(
+        HTTP_STATUS.BAD_REQUEST,
+        `${incomplete.length} line item(s) are missing required fields.`,
+        { code: "REQUIRED_FIELDS_MISSING", details: { lines: incomplete } },
+      );
+    }
+    if (blocked.length) {
+      throw AppError(
+        HTTP_STATUS.BAD_REQUEST,
+        `${blocked.length} line item(s) have mandatory fields that nobody has verified. Check them on the Spec review tab.`,
+        { code: "REQUIRED_FIELDS_UNVERIFIED", details: { lines: blocked } },
+      );
+    }
+    items.forEach((line) => assertUsableQuantity(line.quantity));
+    const split = await splitMultiMakerLines(rfqId);
+    await updateRfqStatus(
+      rfqId,
+      RFQ_STATUSES.SUPPLIER_IDENTIFICATION,
+      user.sub,
+    );
+    await updateRfqProductMatchingStatus(
+      rfqId,
+      PRODUCT_MATCHING_JOB_STATUSES.RUNNING,
+    );
+    await audit(rfqId, AUDIT_ACTIONS.RFQ_SOURCING_STARTED, user.sub, {
+      lineCount: items.length,
+    });
+    return split;
+  });
   try {
     await insertRfqActivity({
       rfqId,
@@ -1754,13 +2200,7 @@ export const startRfqProductMatching = async (
     .then(async () => {
       const latest = await listActiveLineItems(rfqId);
       await matchRfqLineSuppliers(latest, rfq.templateFields);
-      const matched = await listActiveLineItems(rfqId);
-      const enquiries = await refreshVendorEnquiryPacks(matched, rfqId);
-      if (
-        enquiries.some((enquiry) => enquiry.status === ENQUIRY_STATUSES.DRAFT)
-      ) {
-        await updateRfqStatus(rfqId, RFQ_STATUSES.SUPPLIER_ENQUIRY);
-      }
+      await refreshAfterChange(rfqId, null);
       await updateRfqProductMatchingStatus(
         rfqId,
         PRODUCT_MATCHING_JOB_STATUSES.COMPLETED,
@@ -1793,15 +2233,7 @@ export const confirmRfqLineProductMatch = async (
   optionIndex: number,
   user: AuthUser,
 ): Promise<RfqLineItem> => {
-  await requireAccessibleRfq(rfqId, user);
-  const items = await listLineItems(rfqId);
-  const item = items.find((row) => row.id === lineItemId);
-  if (!item) {
-    throw AppError(HTTP_STATUS.NOT_FOUND, "Line item not found.", {
-      code: "LINE_ITEM_NOT_FOUND",
-    });
-  }
-  assertLineActive(item);
+  const item = await requireLineOnRfq(rfqId, lineItemId, user);
   const target = item.productMatches.find(
     (match) => match.optionIndex === optionIndex && match.productId,
   );
@@ -1820,20 +2252,10 @@ export const confirmRfqLineProductMatch = async (
   }
   const updated = { ...item, productMatches };
   await matchLineSuppliers(updated, current.templateFields);
-  const latest = await listActiveLineItems(rfqId);
-  const rfq = await findRfqById(rfqId);
-  if (
-    rfq &&
-    (rfq.status === RFQ_STATUSES.SUPPLIER_IDENTIFICATION ||
-      rfq.status === RFQ_STATUSES.SUPPLIER_ENQUIRY)
-  ) {
-    const enquiries = await refreshVendorEnquiryPacks(latest, rfqId);
-    if (
-      enquiries.some((enquiry) => enquiry.status === ENQUIRY_STATUSES.DRAFT)
-    ) {
-      await updateRfqStatus(rfqId, RFQ_STATUSES.SUPPLIER_ENQUIRY);
-    }
-  }
+  await auditLine(item, AUDIT_ACTIONS.PRODUCT_MATCH_CONFIRMED, user, {
+    productId: target.productId,
+  });
+  await refreshAfterChange(rfqId, user.sub);
   try {
     await insertRfqActivity({
       rfqId,
@@ -1854,7 +2276,7 @@ const requireLineOnRfq = async (
   lineItemId: number,
   user: AuthUser,
 ): Promise<RfqLineItem> => {
-  await requireAccessibleRfq(rfqId, user);
+  assertInSourcing(await requireAccessibleRfq(rfqId, user));
   const items = await listLineItems(rfqId);
   const item = items.find((row) => row.id === lineItemId);
   if (!item) {
@@ -1885,7 +2307,7 @@ export const setRfqSupplierSelection = async (
   input: { supplierId: number; lineItemIds: number[]; selected: boolean },
   user: AuthUser,
 ): Promise<RfqDetail> => {
-  await requireAccessibleRfq(rfqId, user);
+  assertInSourcing(await requireAccessibleRfq(rfqId, user));
   const wanted = new Set(input.lineItemIds);
   const lines = (await listLineItems(rfqId)).filter((item) => wanted.has(item.id));
   if (lines.length !== wanted.size) {
@@ -1899,17 +2321,28 @@ export const setRfqSupplierSelection = async (
   const status = input.selected
     ? SUPPLIER_MATCH_STATUSES.SELECTED
     : SUPPLIER_MATCH_STATUSES.UNSELECTED;
-  let changed = 0;
-  for (const line of lines) {
+  const facts = await loadSourcingFacts(rfqId);
+  const changing = lines.filter((line) => {
     const match = (line.supplierMatches ?? []).find(
       (entry) => entry.supplierId === input.supplierId,
     );
-    if (!match || match.matchStatus === status) continue;
-    await setSupplierMatchStatus(line.id, input.supplierId, status);
-    changed += 1;
+    return match && match.matchStatus !== status;
+  });
+  if (input.selected) {
+    changing.forEach((line) => assertNotBarred(facts, line.id, input.supplierId));
   }
-  if (changed) {
-    await refreshEnquiriesAfterSupplierChange(rfqId);
+  if (changing.length) {
+    await withTransaction(async () => {
+      for (const line of changing) {
+        await setSupplierMatchStatus(line.id, input.supplierId, status);
+      }
+      await auditSupplierChoice(rfqId, user, {
+        supplierId: input.supplierId,
+        lineItemIds: changing.map((line) => line.id),
+        selected: input.selected,
+      });
+      await refreshAfterChange(rfqId, user.sub);
+    });
     try {
       await insertRfqActivity({
         rfqId,
@@ -1928,14 +2361,6 @@ export const setRfqSupplierSelection = async (
   return requireDetail(rfqId);
 };
 
-const refreshEnquiriesAfterSupplierChange = async (rfqId: number) => {
-  const latest = await listActiveLineItems(rfqId);
-  const enquiries = await refreshVendorEnquiryPacks(latest, rfqId);
-  if (enquiries.some((enquiry) => enquiry.status === ENQUIRY_STATUSES.DRAFT)) {
-    await updateRfqStatus(rfqId, RFQ_STATUSES.SUPPLIER_ENQUIRY);
-  }
-  return latest;
-};
 
 export const confirmRfqLineSupplierMatch = async (
   rfqId: number,
@@ -1944,8 +2369,24 @@ export const confirmRfqLineSupplierMatch = async (
   user: AuthUser,
 ): Promise<RfqLineItem> => {
   const item = await requireLineOnRfq(rfqId, lineItemId, user);
-  await selectLineSupplier(item, supplierId);
-  const latest = await refreshEnquiriesAfterSupplierChange(rfqId);
+  const wasSelected = (item.supplierMatches ?? []).some(
+    (match) =>
+      match.supplierId === supplierId &&
+      match.matchStatus === SUPPLIER_MATCH_STATUSES.SELECTED,
+  );
+  if (!wasSelected) {
+    assertNotBarred(await loadSourcingFacts(rfqId), lineItemId, supplierId);
+  }
+  await withTransaction(async () => {
+    await selectLineSupplier(item, supplierId);
+    await auditSupplierChoice(rfqId, user, {
+      supplierId,
+      lineItemIds: [lineItemId],
+      selected: !wasSelected,
+    });
+    await refreshAfterChange(rfqId, user.sub);
+  });
+  const latest = await listActiveLineItems(rfqId);
   try {
     await insertRfqActivity({
       rfqId,
@@ -1959,6 +2400,24 @@ export const confirmRfqLineSupplierMatch = async (
   return latest.find((row) => row.id === lineItemId) ?? item;
 };
 
+/** A blocked supplier is listed on the line but not ticked. */
+const addSupplierToLine = async (
+  item: RfqLineItem,
+  supplierId: number,
+  user: AuthUser,
+) => {
+  await withTransaction(async () => {
+    await addManualLineSupplier(item, supplierId);
+    await auditSupplierChoice(item.rfqId, user, {
+      supplierId,
+      lineItemIds: [item.id],
+      added: true,
+    });
+    await refreshAfterChange(item.rfqId, user.sub);
+  });
+  return listActiveLineItems(item.rfqId);
+};
+
 export const addRfqLineSupplierMatch = async (
   rfqId: number,
   lineItemId: number,
@@ -1966,8 +2425,7 @@ export const addRfqLineSupplierMatch = async (
   user: AuthUser,
 ): Promise<RfqLineItem> => {
   const item = await requireLineOnRfq(rfqId, lineItemId, user);
-  await addManualLineSupplier(item, supplierId);
-  const latest = await refreshEnquiriesAfterSupplierChange(rfqId);
+  const latest = await addSupplierToLine(item, supplierId, user);
   try {
     await insertRfqActivity({
       rfqId,
@@ -1993,10 +2451,15 @@ export const createRfqLineSupplier = async (
   user: AuthUser,
 ): Promise<{ supplier: Supplier; lineItem: RfqLineItem }> => {
   const item = await requireLineOnRfq(rfqId, lineItemId, user);
-  const supplier = await createSupplier({
-    ...input,
-    status: MASTER_STATUSES.ACTIVE,
-  });
+  // Buyers may add a supplier here; approving it is done in Masters.
+  const supplier = await createSupplier(
+    {
+      ...input,
+      status: MASTER_STATUSES.ACTIVE,
+      approvalStatus: SUPPLIER_APPROVAL_STATUSES.PROVISIONAL,
+    },
+    user.sub,
+  );
   // Only a confirmed product, or the only one found; never a guess among several.
   const catalogMatches = (item.productMatches ?? []).filter(
     (match) => match.productId,
@@ -2008,8 +2471,7 @@ export const createRfqLineSupplier = async (
   if (product?.productId) {
     await linkProductSupplier(product.productId, supplier.id);
   }
-  await addManualLineSupplier(item, supplier.id);
-  const latest = await refreshEnquiriesAfterSupplierChange(rfqId);
+  const latest = await addSupplierToLine(item, supplier.id, user);
   try {
     await insertRfqActivity({
       rfqId,
@@ -2030,96 +2492,98 @@ export const createRfqLineSupplier = async (
   };
 };
 
+/** Runs one step of the approval and enquiry flow; all of them answer with the new state. */
+const sourcingStep =
+  <Input>(step: (rfqId: number, input: Input, user: AuthUser) => Promise<unknown>) =>
+  async (rfqId: number, input: Input, user: AuthUser): Promise<SourcingView> => {
+    await requireAccessibleRfq(rfqId, user);
+    await step(rfqId, input, user);
+    return buildSourcingView(rfqId);
+  };
+
+export const getSourcing = sourcingStep<void>(async () => undefined);
+
+export const checkSourcing = sourcingStep<void>(async (rfqId, _input, user) => {
+  assertInSourcing(await requireRfq(rfqId));
+  await refreshAfterChange(rfqId, user.sub);
+});
+
+export const submitRfqShortlist = sourcingStep<void>((rfqId, _input, user) =>
+  submitShortlist(rfqId, user),
+);
+
+export const askSupplierException = sourcingStep<{
+  lineItemId: number;
+  supplierId: number;
+  reason: string;
+}>(requestSupplierException);
+
+export const askFieldException = async (
+  rfqId: number,
+  input: { lineItemId: number; key: string; reason: string },
+  user: AuthUser,
+): Promise<SpecReview> => {
+  await requestFieldException(await requireAccessibleRfq(rfqId, user), input, user);
+  return getSpecReview(rfqId, user);
+};
+
 export const createRfqSupplierEnquiries = async (
   rfqId: number,
   user: AuthUser,
 ): Promise<RfqDetail> => {
-  const rfq = await requireAccessibleRfq(rfqId, user);
-  if (
-    rfq.status !== RFQ_STATUSES.SUPPLIER_IDENTIFICATION &&
-    rfq.status !== RFQ_STATUSES.SUPPLIER_ENQUIRY
-  ) {
-    throw AppError(
-      HTTP_STATUS.BAD_REQUEST,
-      "Select suppliers after matching, before sending enquiries.",
-      { code: "RFQ_NOT_READY_FOR_ENQUIRY" },
-    );
-  }
-  const items = await listActiveLineItems(rfqId);
-  const enquiries = await buildVendorEnquiries(items, rfqId);
-  if (!enquiries.some((enquiry) => enquiry.status === ENQUIRY_STATUSES.DRAFT)) {
-    throw AppError(
-      HTTP_STATUS.BAD_REQUEST,
-      "Selected suppliers already have sent enquiries.",
-      { code: "ENQUIRY_ALREADY_SENT" },
-    );
-  }
-  await updateRfqStatus(rfqId, RFQ_STATUSES.SUPPLIER_ENQUIRY);
-  try {
-    await insertRfqActivity({
-      rfqId,
-      eventType: "enquiries_created",
-      data: { count: enquiries.length },
-      createdBy: user.sub,
-    });
-  } catch {
-    // ignore
-  }
+  await requireAccessibleRfq(rfqId, user);
+  await prepareEnquiries(rfqId, user);
   return requireDetail(rfqId);
 };
 
-/** What each enquiry will send (columns, rows, Excel or not) before sending. */
-export const previewRfqSupplierEnquiries = async (
-  rfqId: number,
-  user: AuthUser,
-) => {
-  await requireAccessibleRfq(rfqId, user);
-  const { contents } = await enquiryContentsForRfq(rfqId);
-  return contents.map(({ enquiry, content }) => ({
-    enquiryId: enquiry.id,
-    supplierId: enquiry.supplierId,
-    supplierName: enquiry.supplierName,
-    status: enquiry.status,
-    ...content,
-  }));
+export const setRfqEnquiryTerms = sourcingStep<{
+  enquiryIds: number[];
+  deadline: string | null;
+  terms: EnquiryTerms;
+}>(editEnquiryTerms);
+
+export const submitRfqEnquiries = sourcingStep<number[]>(submitEnquiries);
+
+/** What each enquiry sends: the stored version, exactly as it is approved. */
+export const previewRfqSupplierEnquiries = async (rfqId: number, user: AuthUser) => {
+  const rfq = await requireAccessibleRfq(rfqId, user);
+  const [versions, enquiries] = await Promise.all([
+    listEnquiryVersions(rfqId),
+    listEnquiriesForRfq(rfqId),
+  ]);
+  return versions.flatMap((version) => {
+    const enquiry = enquiries.find((row) => row.id === version.enquiryId);
+    if (!enquiry) return [];
+    return [
+      {
+        enquiryId: enquiry.id,
+        versionId: version.id,
+        version: version.version,
+        versionStatus: version.status,
+        supplierId: enquiry.supplierId,
+        supplierName: enquiry.supplierName,
+        toEmail: version.toEmail,
+        subject: enquiryEmail(rfq.internalId, enquiry.supplierName, version).subject,
+        deadline: version.deadline,
+        terms: version.terms,
+        status: enquiry.status,
+        ...version.content,
+      },
+    ];
+  });
 };
 
+/** Queues approved enquiries; the outbox worker sends them. */
 export const sendRfqSupplierEnquiries = async (
   rfqId: number,
   user: AuthUser,
   enquiryIds: number[],
 ): Promise<RfqDetail> => {
-  const rfq = await requireAccessibleRfq(rfqId, user);
-  if (
-    rfq.status !== RFQ_STATUSES.SUPPLIER_ENQUIRY &&
-    rfq.status !== RFQ_STATUSES.WAITING_FOR_QUOTES
-  ) {
-    throw AppError(
-      HTTP_STATUS.BAD_REQUEST,
-      "Create enquiry packs before sending.",
-      { code: "RFQ_NOT_IN_ENQUIRY" },
-    );
-  }
-  await sendVendorEnquiries(rfqId, user.sub, enquiryIds);
-  try {
-    await insertRfqActivity({
-      rfqId,
-      eventType: "enquiries_sent",
-      data: { count: enquiryIds.length, enquiryIds },
-      createdBy: user.sub,
-    });
-  } catch {
-    // ignore
-  }
-  const detail = await requireDetail(rfqId);
-  const draftsLeft = (detail.enquiries ?? []).some(
-    (enquiry) => enquiry.status === ENQUIRY_STATUSES.DRAFT,
-  );
-  if (!draftsLeft && rfq.status === RFQ_STATUSES.SUPPLIER_ENQUIRY) {
-    await updateRfqStatus(rfqId, RFQ_STATUSES.WAITING_FOR_QUOTES);
-    return requireDetail(rfqId);
-  }
-  return detail;
+  await requireAccessibleRfq(rfqId, user);
+  await accessTokenForUser(user.sub);
+  await queueEnquiries(rfqId, enquiryIds, user);
+  wakeOutbox();
+  return requireDetail(rfqId);
 };
 
 export const removeRfqDocument = async (
@@ -2135,7 +2599,17 @@ export const removeRfqDocument = async (
       { code: "RFQ_DOCUMENTS_LOCKED" },
     );
   }
-  const removed = await deleteRfqDocumentRow(rfqId, documentId);
+  const removed = await withTransaction(async () => {
+    const deleted = await deleteRfqDocumentRow(rfqId, documentId);
+    if (deleted) {
+      await auditDocument(
+        deleted.document,
+        AUDIT_ACTIONS.DOCUMENT_DELETED,
+        user.sub,
+      );
+    }
+    return deleted;
+  });
   if (!removed) {
     throw AppError(HTTP_STATUS.NOT_FOUND, "Document not found.", {
       code: "DOCUMENT_NOT_FOUND",
@@ -2143,4 +2617,49 @@ export const removeRfqDocument = async (
   }
   await refreshRfqAfterDocuments(rfqId);
   return removed;
+};
+
+export const getSpecReview = async (
+  rfqId: number,
+  user: AuthUser,
+): Promise<SpecReview> => buildSpecReview(await requireAccessibleRfq(rfqId, user));
+
+export const verifyRfqFields = async (
+  rfqId: number,
+  items: (FieldRef & { value: string })[],
+  user: AuthUser,
+): Promise<SpecReview> => {
+  await verifyFields(await requireAccessibleRfq(rfqId, user), items, user);
+  return getSpecReview(rfqId, user);
+};
+
+export const correctRfqField = async (
+  rfqId: number,
+  input: FieldRef & { value?: unknown },
+  user: AuthUser,
+): Promise<SpecReview> => {
+  const rfq = await requireAccessibleRfq(rfqId, user);
+  await saveRfqOrThrowUnique(() =>
+    correctField(
+      rfq,
+      { lineItemId: input.lineItemId, key: input.key },
+      input.value,
+      user,
+    ),
+  );
+  return getSpecReview(rfqId, user);
+};
+
+export const requestRfqClarification = async (
+  rfqId: number,
+  input: FieldRef & { note: string },
+  user: AuthUser,
+): Promise<SpecReview> => {
+  await requestClarification(
+    await requireAccessibleRfq(rfqId, user),
+    { lineItemId: input.lineItemId, key: input.key },
+    input.note,
+    user,
+  );
+  return getSpecReview(rfqId, user);
 };

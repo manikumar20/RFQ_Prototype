@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import type { RfqLineItem, SupplierEnquiry } from "../../types/rfq.js";
+import type { RfqLineItem, SupplierEnquiryItem } from "../../types/rfq.js";
 import {
   ITEM_SCOPE,
   type ExtraFieldValue,
@@ -77,7 +77,7 @@ const makerText = (line: RfqLineItem) =>
   [line.manufacturer, line.partNumber].filter(Boolean).join(" / ");
 
 export const buildEnquiryContent = (
-  enquiry: SupplierEnquiry,
+  items: SupplierEnquiryItem[],
   lines: RfqLineItem[],
   fields: TemplateField[],
 ): EnquiryContent => {
@@ -109,7 +109,7 @@ export const buildEnquiryContent = (
     { key: "uom", label: "Unit" },
     ...(showMaker ? [{ key: "manufacturers", label: "Manufacturer / Part No." }] : []),
   ];
-  const fixedRows = enquiry.items.map((item) => {
+  const fixedRows = items.map((item) => {
     const line = byId.get(item.lineItemId);
     return [
       item.customerItemNumber,
@@ -122,7 +122,7 @@ export const buildEnquiryContent = (
 
   // Keep only extra columns that have a value on at least one line.
   const extraCells = extraFields.map((field) =>
-    enquiry.items.map((item) => cellFor(field, byId.get(item.lineItemId))),
+    items.map((item) => cellFor(field, byId.get(item.lineItemId))),
   );
   const usedExtra = extraFields
     .map((field, index) => ({ field, cells: extraCells[index] ?? [] }))

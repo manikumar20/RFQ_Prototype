@@ -1,4 +1,10 @@
-import { DEFAULT_PAGE_SIZE, getPool } from "../../db/_shared/index.js";
+import {
+  DEFAULT_PAGE_SIZE,
+  getPool,
+  withTransaction,
+} from "../../db/_shared/index.js";
+import { AUDIT_ACTIONS, AUDIT_ENTITIES } from "../../types/audit.js";
+import { recordAudit } from "../audit/auditDb.js";
 import {
   DOCUMENT_EXTRACTION_STATUSES,
   LINE_ITEM_ACTIVE_STATUSES,
@@ -336,6 +342,28 @@ const lineItemSelect = `
   FROM rfq_line_items
 `;
 
+/** First status event and audit entry of a new RFQ. */
+const recordCreated = async (rfq: Rfq, createdBy: number | null) => {
+  await pool.query(
+    `INSERT INTO rfq_status_events (rfq_id, status) VALUES ($1, $2)`,
+    [rfq.id, rfq.status],
+  );
+  await recordAudit({
+    actorId: createdBy,
+    action: AUDIT_ACTIONS.RFQ_CREATED,
+    entityType: AUDIT_ENTITIES.RFQ,
+    entityId: rfq.id,
+    rfqId: rfq.id,
+    data: {
+      internalId: rfq.internalId,
+      customerRfqNumber: rfq.customerRfqNumber,
+      docNumber: rfq.docNumber,
+      source: rfq.source,
+    },
+  });
+};
+
+/** Run it inside withTransaction() together with the source snapshot. */
 export const insertRfq = async (
   input: RfqHeaderInput,
   createdBy: number,
@@ -395,6 +423,7 @@ export const insertRfq = async (
   if (!created) {
     throw new Error("Failed to create RFQ.");
   }
+  await recordCreated(created, createdBy);
   await noteRfqActivity(
     created.id,
     RFQ_ACTIVITY_TYPES.RFQ_CREATED,
@@ -467,6 +496,7 @@ export const fillMissingRfqNumbers = async (
   );
 };
 
+/** Run it inside withTransaction() together with the source snapshot. */
 export const insertEmailRfq = async (input: EmailRfqInput): Promise<Rfq> => {
   const { rows } = await pool.query<{ id: string | number }>(
     `
@@ -524,6 +554,7 @@ export const insertEmailRfq = async (input: EmailRfqInput): Promise<Rfq> => {
   if (!created) {
     throw new Error("Failed to create RFQ.");
   }
+  await recordCreated(created, null);
   await noteRfqActivity(
     created.id,
     RFQ_ACTIVITY_TYPES.RFQ_CREATED,
@@ -672,12 +703,12 @@ export const updateRfqHeader = async (
   return findRfqById(rfqId);
 };
 
-export const assignRfq = async (
+export const assignRfq = (
   rfqId: number,
   assignedUserId: number,
   assignedBy: number,
-): Promise<Rfq | undefined> => {
-  const { rowCount } = await pool.query(
+): Promise<Rfq | undefined> => withTransaction(async () => {
+  const { rows } = await pool.query<{ status: RfqStatus }>(
     `
       UPDATE rfqs
       SET
@@ -690,20 +721,29 @@ export const assignRfq = async (
           ELSE assigned_by
         END,
         assigned_user_id = $2,
-        status = CASE
-          WHEN status IN (
-            '${RFQ_STATUSES.NEW}',
-            '${RFQ_ACTIVE_STATUSES.UNASSIGNED}'
-          ) THEN '${RFQ_ACTIVE_STATUSES.ASSIGNED}'
-          ELSE status
-        END,
         updated_at = NOW()
       WHERE id = $1
+      RETURNING status
     `,
     [rfqId, assignedUserId, assignedBy],
   );
 
-  if (!rowCount) return undefined;
+  const current = rows[0];
+  if (!current) return undefined;
+  if (
+    current.status === RFQ_STATUSES.NEW ||
+    current.status === RFQ_STATUSES.UNASSIGNED
+  ) {
+    await updateRfqStatus(rfqId, RFQ_STATUSES.ASSIGNED, assignedBy);
+  }
+  await recordAudit({
+    actorId: assignedBy,
+    action: AUDIT_ACTIONS.RFQ_ASSIGNED,
+    entityType: AUDIT_ENTITIES.RFQ,
+    entityId: rfqId,
+    rfqId,
+    data: { assignedUserId },
+  });
   await noteRfqActivity(
     rfqId,
     RFQ_ACTIVITY_TYPES.RFQ_ASSIGNED,
@@ -711,7 +751,7 @@ export const assignRfq = async (
     assignedBy,
   );
   return findRfqById(rfqId);
-};
+});
 
 export const updateRfqSource = async (
   rfqId: number,
@@ -728,61 +768,85 @@ const touchRfq = async (rfqId: number): Promise<void> => {
   await pool.query(`UPDATE rfqs SET updated_at = NOW() WHERE id = $1`, [rfqId]);
 };
 
-export const updateRfqStatus = async (
+/**
+ * The only place that changes an RFQ's status. Finished RFQs stay as they are.
+ * Every change leaves a status event and an audit entry.
+ */
+export const updateRfqStatus = (
   rfqId: number,
   status: RfqStatus,
-): Promise<void> => {
-  const { rowCount } = await pool.query(
-    `
-      WITH previous AS (
-        SELECT status FROM rfqs WHERE id = $1
-      ), updated AS (
-        UPDATE rfqs
-        SET status = $2, updated_at = NOW()
-        WHERE id = $1
-          AND status NOT IN (
-            '${RFQ_STATUSES.CLOSED}',
-            '${RFQ_STATUSES.COMPLETED}'
-          )
-        RETURNING id
-      )
-      INSERT INTO rfq_status_events (rfq_id, status)
-      SELECT $1, $2
-      FROM previous
-      WHERE previous.status IS DISTINCT FROM $2
-        AND EXISTS (SELECT 1 FROM updated)
-    `,
-    [rfqId, status],
-  );
-  if (!rowCount) return;
-  await noteRfqActivity(rfqId, RFQ_ACTIVITY_TYPES.STATUS_CHANGED, status, null);
-};
+  actorId: number | null = null,
+): Promise<void> =>
+  withTransaction(async () => {
+    const { rows } = await pool.query<{ status: RfqStatus }>(
+      `SELECT status FROM rfqs WHERE id = $1 FOR UPDATE`,
+      [rfqId],
+    );
+    const previous = rows[0]?.status;
+    if (
+      !previous ||
+      previous === status ||
+      previous === RFQ_STATUSES.CLOSED ||
+      previous === RFQ_STATUSES.COMPLETED
+    ) {
+      return;
+    }
+    await pool.query(
+      `UPDATE rfqs SET status = $2, updated_at = NOW() WHERE id = $1`,
+      [rfqId, status],
+    );
+    await pool.query(
+      `INSERT INTO rfq_status_events (rfq_id, status) VALUES ($1, $2)`,
+      [rfqId, status],
+    );
+    await recordAudit({
+      actorId,
+      action: AUDIT_ACTIONS.RFQ_STATUS_CHANGED,
+      entityType: AUDIT_ENTITIES.RFQ,
+      entityId: rfqId,
+      rfqId,
+      data: { from: previous, to: status },
+    });
+    await noteRfqActivity(
+      rfqId,
+      RFQ_ACTIVITY_TYPES.STATUS_CHANGED,
+      status,
+      actorId,
+    );
+  });
 
-export const clearRfqAssignee = async (
+export const clearRfqAssignee = (
   rfqId: number,
   clearedBy: number,
-): Promise<Rfq | undefined> => {
-  const { rowCount } = await pool.query(
+): Promise<Rfq | undefined> => withTransaction(async () => {
+  const { rows } = await pool.query<{ status: RfqStatus }>(
     `
       UPDATE rfqs
       SET
         assigned_user_id = NULL,
-        status = CASE
-          WHEN status = '${RFQ_ACTIVE_STATUSES.ASSIGNED}'
-            THEN '${RFQ_ACTIVE_STATUSES.UNASSIGNED}'
-          ELSE status
-        END,
         updated_at = NOW()
       WHERE id = $1
         AND status NOT IN (
           '${RFQ_STATUSES.CLOSED}',
           '${RFQ_STATUSES.COMPLETED}'
         )
+      RETURNING status
     `,
     [rfqId],
   );
 
-  if (!rowCount) return undefined;
+  const current = rows[0];
+  if (!current) return undefined;
+  if (current.status === RFQ_STATUSES.ASSIGNED) {
+    await updateRfqStatus(rfqId, RFQ_STATUSES.UNASSIGNED, clearedBy);
+  }
+  await recordAudit({
+    actorId: clearedBy,
+    action: AUDIT_ACTIONS.RFQ_UNASSIGNED,
+    entityType: AUDIT_ENTITIES.RFQ,
+    entityId: rfqId,
+    rfqId,
+  });
   await noteRfqActivity(
     rfqId,
     RFQ_ACTIVITY_TYPES.RFQ_UNASSIGNED,
@@ -790,7 +854,7 @@ export const clearRfqAssignee = async (
     clearedBy,
   );
   return findRfqById(rfqId);
-};
+});
 
 export const updateRfqProductMatchingStatus = async (
   rfqId: number,
@@ -1118,6 +1182,11 @@ type DocumentRow = {
   file_hash: string;
   group_id: string | null;
   group_name: string;
+  version: number;
+  source_snapshot_id: number | null;
+  extraction_error: string;
+  extraction_warnings: string[];
+  expected_line_count: number | null;
 };
 
 const documentSelect = `
@@ -1136,6 +1205,11 @@ const documentSelect = `
     d.group_id,
     d.group_name,
     d.file_hash,
+    d.version,
+    d.source_snapshot_id,
+    d.extraction_error,
+    d.extraction_warnings,
+    d.expected_line_count,
     (
       SELECT COUNT(*)::int
       FROM rfq_line_items li
@@ -1168,6 +1242,11 @@ const mapDocument = (row: DocumentRow): RfqDocument => ({
   fileHash: row.file_hash ?? "",
   groupId: row.group_id ?? null,
   groupName: row.group_name ?? "",
+  version: row.version,
+  sourceSnapshotId: row.source_snapshot_id,
+  extractionError: row.extraction_error,
+  extractionWarnings: row.extraction_warnings,
+  expectedLineCount: row.expected_line_count,
 });
 
 export const listRfqDocuments = async (
@@ -1198,7 +1277,9 @@ export const insertRfqDocument = async (input: {
   storedName: string;
   mimeType: string;
   documentType: string;
-  uploadedBy: number;
+  /** Null for files that arrived by email. */
+  uploadedBy: number | null;
+  sourceSnapshotId?: number | null;
   isDraft?: boolean;
   extractionStatus?: DocumentExtractionStatus;
   groupId?: string;
@@ -1218,9 +1299,18 @@ export const insertRfqDocument = async (input: {
         extraction_status,
         group_id,
         group_name,
-        file_hash
+        file_hash,
+        source_snapshot_id,
+        version
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+        (
+          SELECT COALESCE(MAX(version), 0) + 1
+          FROM rfq_documents
+          WHERE rfq_id = $1 AND LOWER(file_name) = LOWER($2)
+        )
+      )
       RETURNING id
     `,
     [
@@ -1235,6 +1325,7 @@ export const insertRfqDocument = async (input: {
       input.groupId ?? null,
       input.groupName ?? "",
       input.fileHash ?? "",
+      input.sourceSnapshotId ?? null,
     ],
   );
   const created = await findRfqDocument(input.rfqId, Number(rows[0]?.id));
@@ -1436,6 +1527,17 @@ export const listInterruptedExtractions = async (): Promise<RfqDocument[]> => {
   return rows.map(mapDocument);
 };
 
+/** Moves a line to another document of the same group. */
+export const setLineItemDocument = async (
+  lineItemId: number,
+  documentId: number,
+): Promise<void> => {
+  await pool.query(
+    `UPDATE rfq_line_items SET source_document_id = $2, updated_at = NOW() WHERE id = $1`,
+    [lineItemId, documentId],
+  );
+};
+
 /** Drop lines a crashed run left behind so a rerun starts clean. */
 export const deleteDocumentLineItems = async (
   rfqId: number,
@@ -1448,6 +1550,43 @@ export const deleteDocumentLineItems = async (
   return result.rowCount ?? 0;
 };
 
+/** Keep a document that could not be read, so the user can see why and retry. */
+export const failDocumentExtraction = async (
+  rfqId: number,
+  documentId: number,
+  error: string,
+): Promise<void> => {
+  await pool.query(
+    `
+      UPDATE rfq_documents
+      SET extraction_status = '${DOCUMENT_EXTRACTION_STATUSES.FAILED}',
+        extraction_error = $3
+      WHERE rfq_id = $1 AND id = $2
+    `,
+    [rfqId, documentId, error],
+  );
+};
+
+export const saveExtractionReport = async (
+  rfqId: number,
+  documentId: number,
+  report: { expectedLineCount: number | null; warnings: string[] },
+): Promise<void> => {
+  await pool.query(
+    `
+      UPDATE rfq_documents
+      SET expected_line_count = $3, extraction_warnings = $4::jsonb
+      WHERE rfq_id = $1 AND id = $2
+    `,
+    [
+      rfqId,
+      documentId,
+      report.expectedLineCount,
+      JSON.stringify(report.warnings),
+    ],
+  );
+};
+
 export const resetDocumentForRerun = async (
   rfqId: number,
   documentId: number,
@@ -1455,7 +1594,11 @@ export const resetDocumentForRerun = async (
   await pool.query(
     `
       UPDATE rfq_documents
-      SET extraction_status = '${DOCUMENT_EXTRACTION_STATUSES.RUNNING}', extraction_progress = 0
+      SET extraction_status = '${DOCUMENT_EXTRACTION_STATUSES.RUNNING}',
+        extraction_progress = 0,
+        extraction_error = '',
+        extraction_warnings = '[]'::jsonb,
+        expected_line_count = NULL
       WHERE rfq_id = $1 AND id = $2
     `,
     [rfqId, documentId],
@@ -1560,7 +1703,12 @@ export const deleteExpiredDraftDocuments = async (
         is_draft,
         extraction_status,
         0 AS extraction_progress,
-        0 AS extracted_line_count
+        0 AS extracted_line_count,
+        version,
+        source_snapshot_id,
+        extraction_error,
+        extraction_warnings,
+        expected_line_count
     `,
     [olderThanHours],
   );

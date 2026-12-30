@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
   PageActions,
@@ -38,6 +38,7 @@ type MasterListToolbarProps = {
   onStatusChange: (value: string) => void;
   addTo: string;
   addLabel: string;
+  extraAction?: ReactNode;
 };
 
 export const MasterListToolbar = ({
@@ -50,6 +51,7 @@ export const MasterListToolbar = ({
   onStatusChange,
   addTo,
   addLabel,
+  extraAction,
 }: MasterListToolbarProps) => (
   <PageActions>
     <Input
@@ -89,6 +91,7 @@ export const MasterListToolbar = ({
           </SelectContent>
         </Select>
       </ToolbarGroup>
+      {extraAction}
       <Button asChild>
         <Link to={addTo}>{addLabel}</Link>
       </Button>

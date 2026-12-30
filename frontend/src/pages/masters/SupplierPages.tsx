@@ -7,6 +7,8 @@ import {
   MasterListToolbar,
   useMasterListFilters,
 } from "@/components/masters/MasterListToolbar";
+import { CertificateImportDialog } from "@/components/masters/CertificateImportDialog";
+import { SupplierComplianceSection } from "@/components/masters/SupplierComplianceSection";
 import { SupplierMatchingSection } from "@/components/masters/SupplierMatchingSection";
 import {
   SupplierFormFields,
@@ -20,7 +22,11 @@ import {
 } from "@/components/table/DataTable";
 import { Button } from "@/components/ui/button";
 import { PATHS, supplierDetailPath } from "@/constants/paths";
-import { LOOKUP_PAGE_SIZE, MASTER_STATUS_LABELS } from "@/constants/rfq";
+import {
+  LOOKUP_PAGE_SIZE,
+  MASTER_STATUS_LABELS,
+  SUPPLIER_APPROVAL_LABELS,
+} from "@/constants/rfq";
 import { ApiError } from "@/services/client";
 import { listManufacturers } from "@/services/manufacturerService";
 import {
@@ -53,11 +59,21 @@ export const SupplierListPage = () => {
       resetDeps: [debouncedQ, country, status],
     });
   const filtered = Boolean(debouncedQ || country || status);
+  const [importOpen, setImportOpen] = useState(false);
 
   return (
     <ListPage
       toolbar={
         <MasterListToolbar
+          extraAction={
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setImportOpen(true)}
+            >
+              Import certificates
+            </Button>
+          }
           q={q}
           onQChange={setQ}
           searchPlaceholder="Search ID or name"
@@ -75,8 +91,11 @@ export const SupplierListPage = () => {
       onPageChange={setPage}
       onPageSizeChange={setPageSize}
     >
+      {importOpen ? (
+        <CertificateImportDialog onClose={() => setImportOpen(false)} />
+      ) : null}
       <DataTable
-        columnCount={10}
+        columnCount={11}
         minWidthClass="min-w-[960px]"
         loading={loading}
         error={error}
@@ -93,6 +112,7 @@ export const SupplierListPage = () => {
             <TableHead>Manufacturer</TableHead>
             <TableHead>Manufacturer ID</TableHead>
             <TableHead>Website</TableHead>
+            <TableHead>Approval</TableHead>
             <TableHead>Status</TableHead>
           </>
         }
@@ -126,6 +146,15 @@ export const SupplierListPage = () => {
             </TableCell>
             <TableCell className="max-w-[12rem]">
               <OverflowCell text={dash(supplier.website)} />
+            </TableCell>
+            <TableCell
+              className={
+                supplier.approvalStatus === "BLOCKED"
+                  ? "font-medium text-destructive"
+                  : undefined
+              }
+            >
+              {SUPPLIER_APPROVAL_LABELS[supplier.approvalStatus]}
             </TableCell>
             <TableCell>
               {MASTER_STATUS_LABELS[supplier.status] ?? supplier.status}
@@ -167,6 +196,7 @@ export const SupplierFormPage = () => {
             website: supplier.website,
             email: supplier.email ?? "",
             status: supplier.status,
+            approvalStatus: supplier.approvalStatus,
           });
         }
       } catch (err) {
@@ -241,15 +271,19 @@ export const SupplierFormPage = () => {
         manufacturers={manufacturers}
       />
       {supplierId ? (
-        <SupplierMatchingSection
-          supplierId={supplierId}
-          manufacturers={manufacturers}
-        />
+        <>
+          <SupplierComplianceSection supplierId={supplierId} />
+          <SupplierMatchingSection
+            supplierId={supplierId}
+            manufacturers={manufacturers}
+          />
+        </>
       ) : (
         <div className="space-y-1 border-t pt-4 md:col-span-2">
-          <p className="text-sm font-semibold">Matching</p>
+          <p className="text-sm font-semibold">Certificates and matching</p>
           <p className="text-sm text-muted-foreground">
-            Matching settings are available after the supplier is saved.
+            Certificates, restrictions and matching settings are available after
+            the supplier is saved.
           </p>
         </div>
       )}

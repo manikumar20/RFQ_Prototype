@@ -1,31 +1,32 @@
-import fs from "node:fs/promises";
 import type {
+  ExtractedLineItem,
   LineManufacturerOption,
   RfqLineItemInput,
 } from "../../types/rfq.js";
 import { AppError, HTTP_STATUS } from "../../utils/errors/index.js";
 import { env } from "../../config/env.js";
-import { MAX_TEXT_CHARS, extractLineItemsWithClaude, preferProductName } from "./claudeLineItemExtraction.js";
+import {
+  MAX_TEXT_CHARS,
+  extractLineItemsWithClaude,
+  preferProductName,
+  type ReadItem,
+} from "./claudeLineItemExtraction.js";
+import { readDocumentLines, taggedText } from "./documentLines.js";
 import {
   addTokenUsage,
   emptyTokenUsage,
   type ExtractionTokenUsage,
 } from "./extractionTokens.js";
+import { splitPdfParts } from "./documentText.js";
 import {
-  officePlainText,
-  pdfRowText,
-  splitPdfParts,
-  textIsUsable,
-} from "./documentText.js";
+  lineFieldValues,
+  resolveSource,
+  statedLineCount,
+} from "./fieldEvidence.js";
 import { withManufacturerOptions } from "./lineManufacturers.js";
 import type { TemplateField } from "../../types/templates.js";
 import { mergeExtraFields } from "../templates/extraFieldValues.js";
 
-const extensionOf = (fileName: string) => {
-  const dot = fileName.lastIndexOf(".");
-  if (dot < 0) return "";
-  return fileName.slice(dot).toLowerCase();
-};
 
 const READ_SHARE = 20;
 
@@ -131,14 +132,24 @@ const chunkCharsFor = (extraFieldCount: number) => {
     : SMALL_CHUNK_CHARS;
 };
 
+export type ExtractionReport = {
+  /** Line count the document states itself; null when it does not. */
+  statedLineCount: number | null;
+  /** What a person should check, in plain words. */
+  warnings: string[];
+};
+
+type Job = { buffer: Buffer; text: string; firstPage: number };
+
 export const extractLineItemsFromFile = async (
   filePath: string,
   originalName: string,
-  onBatch: (items: RfqLineItemInput[]) => Promise<void>,
+  onBatch: (items: ExtractedLineItem[]) => Promise<void>,
   onProgress?: (percent: number) => Promise<void>,
   usage: ExtractionTokenUsage = emptyTokenUsage(),
   templateFields: TemplateField[] = [],
-): Promise<ExtractionTokenUsage> => {
+  rfqId: number | null = null,
+): Promise<ExtractionReport> => {
   const extraFields = templateFields.filter((field) => !field.isDefault);
   if (!env.anthropicApiKey) {
     throw AppError(
@@ -157,29 +168,32 @@ export const extractLineItemsFromFile = async (
     await onProgress(shown);
   };
 
-  const buffer = await fs.readFile(filePath);
-  const ext = extensionOf(originalName) || extensionOf(filePath);
   await report(0);
-  const officeText =
-    ext === ".txt"
-      ? buffer.toString("utf8")
-      : ext === ".pdf"
-        ? (
-            await pdfRowText(buffer, async (done, total) => {
-              await report((done / Math.max(total, 1)) * READ_SHARE);
-            })
-          ).text
-        : await officePlainText(buffer, ext);
-  if (ext !== ".pdf") await report(READ_SHARE);
-  const sendText = ext !== ".pdf" || textIsUsable(officeText);
-  const jobs = sendText
-    ? chunkPlainText(officeText, chunkCharsFor(extraFields.length)).map(
-        (text) => ({ buffer, text }),
-      )
-    : (await splitPdfParts(buffer)).map((part) => ({
-        buffer: part,
-        text: "",
-      }));
+  const { ext, buffer, lines, unreadablePages } = await readDocumentLines(
+    filePath,
+    originalName,
+    (done, total) => report((done / Math.max(total, 1)) * READ_SHARE),
+  );
+  await report(READ_SHARE);
+  const jobs: Job[] =
+    lines.length || ext !== ".pdf"
+      ? chunkPlainText(
+          taggedText(lines),
+          chunkCharsFor(extraFields.length),
+        ).map((text) => ({ buffer, text, firstPage: 1 }))
+      : (await splitPdfParts(buffer)).map((part) => ({ ...part, text: "" }));
+
+  const withSources = ({ item, sources }: ReadItem, job: Job): ExtractedLineItem => {
+    const byKey = new Map(sources.map((source) => [source.key, source]));
+    return {
+      ...item,
+      sources: Object.entries(lineFieldValues(item)).map(([key, value]) =>
+        resolveSource(byKey.get(key), key, value, lines, job.firstPage),
+      ),
+    };
+  };
+  let rejected = 0;
+  let unread = false;
   const workShare = 100 - READ_SHARE;
   const done = jobs.map(() => 0);
   const publish = async () => {
@@ -188,64 +202,61 @@ export const extractLineItemsFromFile = async (
   };
 
   let persistLock = Promise.resolve();
-  const persistFor = (index: number) => (items: RfqLineItemInput[]) => {
-    persistLock = persistLock
-      .then(async () => {
-        await onBatch(items);
-        const rows = Math.max(1, lineCount(jobs[index]?.text ?? ""));
-        const step = jobs[index]?.text ? items.length / rows : 0.2;
-        done[index] = Math.min(1, (done[index] ?? 0) + step);
-        await publish();
-      })
-      .catch((error) => {
-        console.error("Failed to persist extracted line items.", error);
-      });
-    return persistLock;
+  // A failed save fails the document: losing lines silently is worse.
+  const persistFor = (index: number, job: Job) => (items: ReadItem[]) => {
+    const saved = persistLock.then(async () => {
+      await onBatch(items.map((item) => withSources(item, job)));
+      const rows = Math.max(1, lineCount(job.text));
+      const step = job.text ? items.length / rows : 0.2;
+      done[index] = Math.min(1, (done[index] ?? 0) + step);
+      await publish();
+    });
+    persistLock = saved.catch(() => undefined);
+    return saved;
   };
 
-  const extractTextPiece = async (
-    piece: { buffer: Buffer; text: string },
-    index: number,
-    depth: number,
-  ) => {
+  const extractTextPiece = async (piece: Job, index: number, depth: number) => {
     const result = await extractLineItemsWithClaude({
       buffer: piece.buffer,
       originalName,
       ext,
       officeText: piece.text,
-      onBatch: persistFor(index),
+      onBatch: persistFor(index, piece),
       extraFields,
+      rfqId,
     });
     addTokenUsage(usage, result.usage);
-    if (result.stopReason !== "max_tokens" || depth >= MAX_SPLIT_DEPTH) return;
+    rejected += result.rejected;
+    if (!result.truncated) return;
+    if (depth >= MAX_SPLIT_DEPTH) {
+      unread = true;
+      return;
+    }
     const tail = tailAfterLastItem(piece.text, result.items);
     if (
       tail.length > MIN_PIECE_CHARS &&
       tail.length < piece.text.length - TAIL_MARGIN_CHARS
     ) {
-      await extractTextPiece(
-        { buffer: piece.buffer, text: tail },
-        index,
-        depth + 1,
-      );
+      await extractTextPiece({ ...piece, text: tail }, index, depth + 1);
       return;
     }
     if (result.items.length === 0 && piece.text.length > HALVE_ABOVE_CHARS) {
       const mid = snapBack(piece.text, Math.floor(piece.text.length / 2));
-      if (mid <= MIN_PIECE_CHARS || mid >= piece.text.length - MIN_PIECE_CHARS) {
+      if (mid > MIN_PIECE_CHARS && mid < piece.text.length - MIN_PIECE_CHARS) {
+        await extractTextPiece(
+          { ...piece, text: piece.text.slice(0, mid) },
+          index,
+          depth + 1,
+        );
+        await extractTextPiece(
+          { ...piece, text: piece.text.slice(mid) },
+          index,
+          depth + 1,
+        );
         return;
       }
-      await extractTextPiece(
-        { buffer: piece.buffer, text: piece.text.slice(0, mid) },
-        index,
-        depth + 1,
-      );
-      await extractTextPiece(
-        { buffer: piece.buffer, text: piece.text.slice(mid) },
-        index,
-        depth + 1,
-      );
     }
+    unread = true;
   };
 
   await publish();
@@ -263,8 +274,23 @@ export const extractLineItemsFromFile = async (
       await publish();
     },
   );
-  await persistLock;
-  return usage;
+  const stated = statedLineCount(lines);
+  return {
+    statedLineCount: stated,
+    warnings: [
+      ...(unread
+        ? ["The answer was cut off, so some lines may be missing."]
+        : []),
+      ...(rejected
+        ? [`${rejected} row(s) were left out because they could not be read.`]
+        : []),
+      ...(unreadablePages.length
+        ? [
+            `Page(s) ${unreadablePages.join(", ")} have no readable text and were not read.`,
+          ]
+        : []),
+    ],
+  };
 };
 
 export const lineItemDedupeKey = (item: {

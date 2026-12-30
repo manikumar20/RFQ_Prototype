@@ -105,10 +105,10 @@ export const handleGoogleCallback = async (
 };
 
 export const handleRfqMailboxDisconnect = async (
-  _request: Request,
+  request: Request,
   response: Response,
 ) => {
-  await disconnectRfqMailbox();
+  await disconnectRfqMailbox(getAuthUser(request).sub);
   response.status(HTTP_STATUS.NO_CONTENT).send();
 };
 

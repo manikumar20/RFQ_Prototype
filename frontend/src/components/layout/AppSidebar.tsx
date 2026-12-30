@@ -1,18 +1,41 @@
+import { useEffect, useState } from "react";
 import { LogOut } from "lucide-react";
-import { NavLink } from "react-router-dom";
+import { NavLink, useLocation } from "react-router-dom";
 import { useAuth } from "@/auth/useAuth";
+import { APPROVALS_CHANGED } from "@/components/approvals/ApprovalActions";
 import { Button } from "@/components/ui/button";
 import { PATHS } from "@/constants/paths";
 import { navForRole } from "@/constants/nav";
 import { ROLE_LABELS } from "@/constants/roles";
 import { cn } from "@/lib/utils";
+import { getWorkCounts } from "@/services/approvalService";
 
 type AppSidebarProps = {
   onNavigate?: () => void;
 };
 
+const COUNTS_POLL_MS = 60_000;
+
+/** Work waiting for this user, by menu entry. */
+const useWorkCounts = (): Record<string, number> => {
+  const { pathname } = useLocation();
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  useEffect(() => {
+    const load = () => void getWorkCounts().then(setCounts).catch(() => undefined);
+    load();
+    const poll = window.setInterval(load, COUNTS_POLL_MS);
+    window.addEventListener(APPROVALS_CHANGED, load);
+    return () => {
+      window.clearInterval(poll);
+      window.removeEventListener(APPROVALS_CHANGED, load);
+    };
+  }, [pathname]);
+  return counts;
+};
+
 export const AppSidebar = ({ onNavigate }: AppSidebarProps) => {
   const { user, logout } = useAuth();
+  const counts = useWorkCounts();
   const items = user ? navForRole(user.role) : [];
 
   return (
@@ -47,6 +70,11 @@ export const AppSidebar = ({ onNavigate }: AppSidebarProps) => {
             >
               <Icon className="size-4" />
               {item.label}
+              {counts[item.id] ? (
+                <span className="ml-auto rounded-full bg-primary px-2 text-xs text-primary-foreground">
+                  {counts[item.id]}
+                </span>
+              ) : null}
             </NavLink>
           );
         })}

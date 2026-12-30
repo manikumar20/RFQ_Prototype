@@ -1,0 +1,19 @@
+{
+  "cases": [
+    {
+      "file": "../test-set/08-bearings-jpy-merged-headers.xlsx",
+      "lines": [
+        {"line_no":"1","short_description":"Deep Groove Ball Bearing 6205ZZ","quantity":"200","uom":"pc","currency":"JPY","manufacturers":"NSK | 6205ZZCM"},
+        {"line_no":"2","short_description":"Deep Groove Ball Bearing 6308DDU","quantity":"80","uom":"pc","currency":"JPY","manufacturers":"NSK | 6308DDUC3E"},
+        {"line_no":"3","short_description":"Tapered Roller Bearing 32210","quantity":"40","uom":"pc","currency":"JPY","manufacturers":"NTN | 4T-32210"},
+        {"line_no":"4","short_description":"Spherical Roller Bearing 22220 E","quantity":"12","uom":"pc","currency":"JPY","manufacturers":"SKF | 22220 EK/C3"},
+        {"line_no":"5","short_description":"Adapter Sleeve H320","quantity":"12","uom":"pc","currency":"JPY","manufacturers":"SKF | H 320"},
+        {"line_no":"6","short_description":"LM Guide Block HSR25","quantity":"24","uom":"pc","currency":"JPY","manufacturers":"THK | HSR25A1SS"},
+        {"line_no":"7","short_description":"LM Rail HSR25 L=1240mm","quantity":"6","uom":"pc","currency":"JPY","manufacturers":"THK | HSR25-1240L"},
+        {"line_no":"8","short_description":"Cam Follower CF12","quantity":"60","uom":"pc","currency":"JPY","manufacturers":"IKO | CF12BUU"},
+        {"line_no":"9","short_description":"Needle Roller Bearing NK25/20","quantity":"100","uom":"pc","currency":"JPY","manufacturers":"Koyo (JTEKT) | NK25/20"},
+        {"line_no":"10","short_description":"Angular Contact Bearing 7206","quantity":"20","uom":"set","currency":"JPY","manufacturers":"NACHI | 7206BDB"}
+      ]
+    }
+  ]
+}

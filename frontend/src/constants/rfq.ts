@@ -79,6 +79,37 @@ export const RFQ_STATUS_LABELS: Record<RfqStatus, string> = {
   CLOSED: "Closed",
 };
 
+/** What has to happen next at each stage. */
+export const NEXT_ACTIONS: Record<RfqStatus, string> = {
+  NEW: "Assign a buyer",
+  UNASSIGNED: "Assign a buyer",
+  ASSIGNED: "Add documents or line items",
+  EXTRACTION: "Wait for extraction",
+  REVIEW: "Verify the specification",
+  SUPPLIER_IDENTIFICATION: "Approve the supplier shortlist",
+  SUPPLIER_ENQUIRY: "Approve and send enquiries",
+  WAITING_FOR_QUOTES: "Check the quotes received",
+  SUPPLIER_SELECTION: "Compare bids and award",
+  COMMERCIAL: "",
+  QUOTE_READY: "",
+  QUOTE_SUBMITTED: "",
+  COMPLETED: "",
+  CLOSED: "",
+};
+
+/** Whole days between today and the closing date, in words. */
+export const closesIn = (closingDate: string | null) => {
+  if (!closingDate) return "—";
+  const [year = 0, month = 1, day = 1] = closingDate.slice(0, 10).split("-").map(Number);
+  const now = new Date();
+  const days = Math.round(
+    (Date.UTC(year, month - 1, day) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86_400_000,
+  );
+  if (days === 0) return "Today";
+  const count = `${Math.abs(days)} ${Math.abs(days) === 1 ? "day" : "days"}`;
+  return days > 0 ? `In ${count}` : `${count} overdue`;
+};
+
 export const rfqDocumentsLocked = (status: RfqStatus) =>
   status === RFQ_STATUSES.SUPPLIER_IDENTIFICATION ||
   status === RFQ_STATUSES.SUPPLIER_ENQUIRY ||
@@ -111,16 +142,20 @@ export const RFQ_DETAIL_TABS = {
   DETAILS: "details",
   LINES: "lines",
   DOCS: "docs",
+  REVIEW: "review",
   SUPPLIERS: "suppliers",
   ENQUIRIES: "enquiries",
+  QUOTES: "quotes",
 } as const satisfies Record<string, RfqDetailTab>;
 
 export type RfqDetailTab =
   | "details"
   | "lines"
   | "docs"
+  | "review"
   | "suppliers"
-  | "enquiries";
+  | "enquiries"
+  | "quotes";
 
 /** Query-string param holding the open tab. */
 export const RFQ_DETAIL_TAB_PARAM = "tab";
@@ -129,8 +164,10 @@ export const RFQ_DETAIL_TAB_ITEMS: { id: RfqDetailTab; label: string }[] = [
   { id: RFQ_DETAIL_TABS.DETAILS, label: "Details" },
   { id: RFQ_DETAIL_TABS.DOCS, label: "Documents" },
   { id: RFQ_DETAIL_TABS.LINES, label: "Line items" },
+  { id: RFQ_DETAIL_TABS.REVIEW, label: "Spec review" },
   { id: RFQ_DETAIL_TABS.SUPPLIERS, label: "Suppliers" },
   { id: RFQ_DETAIL_TABS.ENQUIRIES, label: "Enquiries" },
+  { id: RFQ_DETAIL_TABS.QUOTES, label: "Quotes & award" },
 ];
 
 const RFQ_STATUS_ORDER: Record<RfqStatus, number> = {
@@ -183,6 +220,8 @@ export const RFQ_SOURCE_LABELS: Record<RfqSource, string> = {
 };
 
 export const DOCUMENT_EXTRACTION_STATUSES = {
+  /** Kept with the RFQ but not read, e.g. from a follow-up email. */
+  NOT_STARTED: "NOT_STARTED",
   PENDING: "PENDING",
   RUNNING: "RUNNING",
   COMPLETED: "COMPLETED",
@@ -190,6 +229,7 @@ export const DOCUMENT_EXTRACTION_STATUSES = {
 } as const satisfies Record<string, DocumentExtractionStatus>;
 
 export type DocumentExtractionStatus =
+  | "NOT_STARTED"
   | "PENDING"
   | "RUNNING"
   | "COMPLETED"
@@ -379,10 +419,6 @@ export const ENQUIRY_STATUSES = {
 
 export type EnquiryStatus = "DRAFT" | "SENT";
 
-export const ENQUIRY_STATUS_LABELS: Record<EnquiryStatus, string> = {
-  DRAFT: "Draft",
-  SENT: "Sent",
-};
 
 /**
  * Where an active line stands in the enquiry process. NO_MATCH: no supplier
@@ -400,7 +436,7 @@ export const LINE_ENQUIRY_STATES = {
 
 export const LINE_ENQUIRY_STATE_LABELS: Record<LineEnquiryState, string> = {
   NO_MATCH: "No Catalogue Match",
-  READY: "Ready to send",
+  READY: "Not sent yet",
   PARTLY_SENT: "Partly sent",
   SENT: "Sent",
 };
@@ -457,6 +493,20 @@ export type MasterStatus = "ACTIVE" | "INACTIVE";
 export const MASTER_STATUS_LABELS: Record<MasterStatus, string> = {
   ACTIVE: "Active",
   INACTIVE: "Inactive",
+};
+
+export const SUPPLIER_APPROVAL_STATUSES = {
+  APPROVED: "APPROVED",
+  PROVISIONAL: "PROVISIONAL",
+  BLOCKED: "BLOCKED",
+} as const satisfies Record<string, SupplierApprovalStatus>;
+
+export type SupplierApprovalStatus = "APPROVED" | "PROVISIONAL" | "BLOCKED";
+
+export const SUPPLIER_APPROVAL_LABELS: Record<SupplierApprovalStatus, string> = {
+  APPROVED: "Approved",
+  PROVISIONAL: "Provisional",
+  BLOCKED: "Blocked",
 };
 
 export const SUPPLIER_TYPES = {

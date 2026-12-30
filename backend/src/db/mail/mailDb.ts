@@ -1,10 +1,12 @@
+import { tokenFitsMailMode } from "../../config/env.js";
 import { getPool } from "../_shared/index.js";
 import {
   ENQUIRY_STATUSES,
   RFQ_ACTIVITY_TYPES,
 } from "../../services/rfq/rfqConstants.js";
 import { noteRfqActivity } from "../rfq/activityDb.js";
-import type { EnquiryReply, MicrosoftAccount } from "../../types/mail.js";
+import { openToken, sealToken } from "./tokenStore.js";
+import type { MicrosoftAccount } from "../../types/mail.js";
 
 const pool = getPool();
 
@@ -26,13 +28,15 @@ const toIso = (value: Date | string | null) => {
   return String(value);
 };
 
+const ACCOUNTS = "user_microsoft_accounts";
+
 const mapAccount = (row: AccountRow): MicrosoftAccount => ({
   userId: Number(row.user_id),
   microsoftId: row.microsoft_id,
   email: row.email,
   displayName: row.display_name,
-  accessToken: row.access_token,
-  refreshToken: row.refresh_token,
+  accessToken: openToken(ACCOUNTS, Number(row.user_id), "access_token", row.access_token),
+  refreshToken: openToken(ACCOUNTS, Number(row.user_id), "refresh_token", row.refresh_token),
   tokenExpiresAt: toIso(row.token_expires_at),
   lastInboxSyncAt: toIso(row.last_inbox_sync_at),
   connectedAt: toIso(row.connected_at) ?? "",
@@ -73,8 +77,8 @@ export const upsertMicrosoftAccount = async (input: {
       input.microsoftId,
       input.email,
       input.displayName,
-      input.accessToken,
-      input.refreshToken,
+      sealToken(ACCOUNTS, input.userId, "access_token", input.accessToken),
+      sealToken(ACCOUNTS, input.userId, "refresh_token", input.refreshToken),
       input.tokenExpiresAt,
     ],
   );
@@ -105,7 +109,8 @@ export const findMicrosoftAccountByUserId = async (
     `,
     [userId],
   );
-  return rows[0] ? mapAccount(rows[0]) : undefined;
+  const account = rows[0] && mapAccount(rows[0]);
+  return account && tokenFitsMailMode(account.accessToken) ? account : undefined;
 };
 
 export const listMicrosoftAccounts = async (): Promise<MicrosoftAccount[]> => {
@@ -124,7 +129,7 @@ export const listMicrosoftAccounts = async (): Promise<MicrosoftAccount[]> => {
       FROM user_microsoft_accounts
     `,
   );
-  return rows.map(mapAccount);
+  return rows.map(mapAccount).filter((account) => tokenFitsMailMode(account.accessToken));
 };
 
 export const updateMicrosoftTokens = async (
@@ -143,7 +148,12 @@ export const updateMicrosoftTokens = async (
         updated_at = NOW()
       WHERE user_id = $1
     `,
-    [userId, accessToken, refreshToken, tokenExpiresAt],
+    [
+      userId,
+      sealToken(ACCOUNTS, userId, "access_token", accessToken),
+      sealToken(ACCOUNTS, userId, "refresh_token", refreshToken),
+      tokenExpiresAt,
+    ],
   );
 };
 
@@ -164,172 +174,12 @@ export const deleteMicrosoftAccount = async (userId: number) => {
   ]);
 };
 
-type ReplyRow = {
-  id: string | number;
-  enquiry_id: string | number;
-  from_email: string;
-  subject: string;
-  body_text: string;
-  ai_summary: string;
-  received_at: Date | string | null;
-};
-
-const mapReply = (row: ReplyRow): EnquiryReply => ({
-  id: Number(row.id),
-  enquiryId: Number(row.enquiry_id),
-  fromEmail: row.from_email,
-  subject: row.subject,
-  bodyText: row.body_text,
-  aiSummary: row.ai_summary,
-  receivedAt: toIso(row.received_at),
-});
-
 const rfqIdForEnquiry = async (enquiryId: number) => {
   const found = await pool.query<{ rfq_id: string | number }>(
     `SELECT rfq_id FROM rfq_supplier_enquiries WHERE id = $1`,
     [enquiryId],
   );
   return Number(found.rows[0]?.rfq_id ?? 0);
-};
-
-export const listRepliesForRfq = async (
-  rfqId: number,
-): Promise<Map<number, EnquiryReply[]>> => {
-  const { rows } = await pool.query<ReplyRow>(
-    `
-      SELECT
-        r.id,
-        r.enquiry_id,
-        r.from_email,
-        r.subject,
-        r.body_text,
-        r.ai_summary,
-        r.received_at
-      FROM rfq_supplier_enquiry_replies r
-      INNER JOIN rfq_supplier_enquiries e ON e.id = r.enquiry_id
-      INNER JOIN rfqs q ON q.id = e.rfq_id
-      WHERE e.rfq_id = $1
-        AND lower(r.from_email) = lower(e.to_email)
-        AND (
-          r.subject ILIKE '%' || q.internal_id || '%'
-          OR r.body_text ILIKE '%' || q.internal_id || '%'
-          OR r.subject ILIKE '%#E' || e.id::text || '%'
-          OR r.body_text ILIKE '%#E' || e.id::text || '%'
-        )
-      ORDER BY r.received_at ASC NULLS LAST, r.id ASC
-    `,
-    [rfqId],
-  );
-  const byEnquiry = new Map<number, EnquiryReply[]>();
-  rows.forEach((row) => {
-    const reply = mapReply(row);
-    const current = byEnquiry.get(reply.enquiryId) ?? [];
-    current.push(reply);
-    byEnquiry.set(reply.enquiryId, current);
-  });
-  return byEnquiry;
-};
-
-export const insertEnquiryReply = async (input: {
-  enquiryId: number;
-  graphMessageId: string;
-  fromEmail: string;
-  subject: string;
-  bodyText: string;
-  aiSummary: string;
-  receivedAt: string | null;
-}): Promise<EnquiryReply | undefined> => {
-  const { rows } = await pool.query<ReplyRow>(
-    `
-      INSERT INTO rfq_supplier_enquiry_replies (
-        enquiry_id,
-        graph_message_id,
-        from_email,
-        subject,
-        body_text,
-        ai_summary,
-        received_at
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-      ON CONFLICT (graph_message_id) DO NOTHING
-      RETURNING
-        id,
-        enquiry_id,
-        from_email,
-        subject,
-        body_text,
-        ai_summary,
-        received_at
-    `,
-    [
-      input.enquiryId,
-      input.graphMessageId,
-      input.fromEmail,
-      input.subject,
-      input.bodyText,
-      input.aiSummary,
-      input.receivedAt,
-    ],
-  );
-  const row = rows[0];
-  if (!row) return undefined;
-  const saved = mapReply(row);
-  const rfqId = await rfqIdForEnquiry(saved.enquiryId);
-  if (rfqId) {
-    await noteRfqActivity(
-      rfqId,
-      RFQ_ACTIVITY_TYPES.ENQUIRY_REPLY_RECEIVED,
-      saved.fromEmail,
-      null,
-    );
-  }
-  return saved;
-};
-
-export type SentEnquiryMatch = {
-  id: number;
-  rfqId: number;
-  internalId: string;
-  conversationId: string;
-  internetMessageId: string;
-  toEmail: string;
-};
-
-export const listSentEnquiriesForUser = async (
-  userId: number,
-): Promise<SentEnquiryMatch[]> => {
-  const { rows } = await pool.query<{
-    id: string | number;
-    rfq_id: string | number;
-    internal_id: string;
-    conversation_id: string;
-    internet_message_id: string;
-    to_email: string;
-  }>(
-    `
-      SELECT
-        e.id,
-        e.rfq_id,
-        q.internal_id,
-        e.conversation_id,
-        e.internet_message_id,
-        e.to_email
-      FROM rfq_supplier_enquiries e
-      INNER JOIN rfqs q ON q.id = e.rfq_id
-      WHERE e.sent_by_user_id = $1
-        AND e.status = '${ENQUIRY_STATUSES.SENT}'
-      ORDER BY e.sent_at DESC NULLS LAST, e.id DESC
-    `,
-    [userId],
-  );
-  return rows.map((row) => ({
-    id: Number(row.id),
-    rfqId: Number(row.rfq_id),
-    internalId: row.internal_id ?? "",
-    conversationId: row.conversation_id ?? "",
-    internetMessageId: row.internet_message_id ?? "",
-    toEmail: row.to_email ?? "",
-  }));
 };
 
 export const markEnquirySentMail = async (

@@ -1,6 +1,6 @@
 # RFQ Automation MCP server
 
-Lets Claude work with the RFQ prototype through 53 tools. It calls the app's API as the signed-in user, so that user's permissions apply. It never touches the database directly.
+Lets Claude work with the RFQ prototype through 57 tools. It calls the app's API as the signed-in user, so that user's permissions apply. It never touches the database directly.
 
 ## Set up
 
@@ -52,4 +52,4 @@ npx @modelcontextprotocol/inspector node "d:\Aignite Consultants\RFQ_Prototype\m
 | `analyze_rfq_document`, `re_extract_rfq_document` | Reading starts on upload; use `choose_rfq_template` with `reextract` to read again |
 | `suggest_template_fields` | Needs a file upload, which stays in the app |
 
-There are no delete tools.
+There are no delete tools. There is also no tool to approve or reject: a person does that in the app.

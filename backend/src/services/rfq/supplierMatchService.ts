@@ -3,12 +3,11 @@ import { MASTER_STATUSES } from "../../types/masters.js";
 import {
   deleteUnselectedSupplierMatches,
   findManufacturerIdByName,
-  listEnquiriesForRfq,
   listLastTimeSuppliersForProduct,
   listSupplierMatchesForLines,
   listSuppliersForMakerPart,
   listSuppliersForProduct,
-  replaceDraftEnquiries,
+
   setSupplierMatchStatus,
   upsertSupplierMatch,
 } from "../../db/rfq/supplierMatchDb.js";
@@ -22,7 +21,7 @@ import type {
   LineProductMatch,
   LineSupplierMatch,
   RfqLineItem,
-  SupplierEnquiry,
+  SupplierEnquiryItem,
 } from "../../types/rfq.js";
 import {
   FIELD_MATCH_ROLES,
@@ -31,9 +30,7 @@ import {
   type TemplateField,
 } from "../../types/templates.js";
 import { AppError, HTTP_STATUS } from "../../utils/errors/index.js";
-import { sendEnquiryEmails } from "../mail/enquiryMailService.js";
 import {
-  ENQUIRY_STATUSES,
   PRODUCT_MATCH_STATUSES,
   SUPPLIER_MATCH_METHODS,
   SUPPLIER_MATCH_STATUSES,
@@ -77,7 +74,7 @@ const extraString = (item: RfqLineItem, key: string) => {
 };
 
 /** Every value this line has for template fields with the given match role. */
-const roleValues = (
+export const roleValues = (
   item: RfqLineItem,
   fields: TemplateField[],
   role: CustomMatchRole,
@@ -190,21 +187,6 @@ export const matchLineSuppliers = async (
   return (await listSupplierMatchesForLines([item.id])).get(item.id) ?? [];
 };
 
-export const refreshVendorEnquiryPacks = async (
-  items: RfqLineItem[],
-  rfqId: number,
-): Promise<SupplierEnquiry[]> => {
-  const hasSelected = items.some((item) =>
-    (item.supplierMatches ?? []).some(
-      (match) => match.matchStatus === SUPPLIER_MATCH_STATUSES.SELECTED,
-    ),
-  );
-  if (!hasSelected) {
-    await replaceDraftEnquiries(rfqId, []);
-    return listEnquiriesForRfq(rfqId);
-  }
-  return buildVendorEnquiries(items, rfqId);
-};
 
 export const matchRfqLineSuppliers = async (
   items: RfqLineItem[],
@@ -276,77 +258,38 @@ const enquiryKey = (item: {
   return `line:${item.lineItemId}`;
 };
 
-export const buildVendorEnquiries = async (
+/** The lines each ticked supplier is asked to quote for. */
+export const enquiryPacks = (
   items: RfqLineItem[],
-  rfqId: number,
-): Promise<SupplierEnquiry[]> => {
-  const packs = new Map<
-    number,
-    {
-      supplierId: number;
-      items: {
-        lineItemId: number;
-        productId: number | null;
-        quantity: string;
-        unitOfMeasure: string;
-      }[];
-      keys: Set<string>;
-    }
-  >();
-
-  items.forEach((item) => {
-    const selected = (item.supplierMatches ?? []).filter(
+): Map<number, SupplierEnquiryItem[]> => {
+  const packs = new Map<number, Map<string, SupplierEnquiryItem>>();
+  for (const line of items) {
+    const selected = (line.supplierMatches ?? []).filter(
       (match) => match.matchStatus === SUPPLIER_MATCH_STATUSES.SELECTED,
     );
-    if (!selected.length) return;
-    if (!item.quantity.trim()) {
+    if (!selected.length) continue;
+    if (!line.quantity.trim()) {
       throw AppError(
         HTTP_STATUS.BAD_REQUEST,
         "Quantity is required before creating enquiries.",
         { code: "LINE_ITEM_QUANTITY_REQUIRED" },
       );
     }
-    const product = selectedProductMatch(item);
-    selected.forEach((match) => {
-      const pack = packs.get(match.supplierId) ?? {
-        supplierId: match.supplierId,
-        items: [],
-        keys: new Set<string>(),
-      };
-      const nextItem = {
-        lineItemId: item.id,
-        productId: product?.productId ?? null,
-        quantity: item.quantity.trim(),
-        unitOfMeasure: item.unitOfMeasure.trim(),
-      };
-      const key = enquiryKey(nextItem);
-      if (!pack.keys.has(key)) {
-        pack.keys.add(key);
-        pack.items.push(nextItem);
-      }
-      packs.set(match.supplierId, pack);
-    });
-  });
-
-  if (!packs.size) {
-    throw AppError(HTTP_STATUS.BAD_REQUEST, "Select at least one supplier.", {
-      code: "SUPPLIER_REQUIRED",
-    });
+    const product = selectedProductMatch(line);
+    const item: SupplierEnquiryItem = {
+      lineItemId: line.id,
+      customerItemNumber: line.customerItemNumber,
+      productId: product?.productId ?? null,
+      productName: product?.productName ?? "",
+      quantity: line.quantity.trim(),
+      unitOfMeasure: line.unitOfMeasure.trim(),
+    };
+    for (const { supplierId } of selected) {
+      const pack = packs.get(supplierId) ?? new Map<string, SupplierEnquiryItem>();
+      const key = enquiryKey(item);
+      if (!pack.has(key)) pack.set(key, item);
+      packs.set(supplierId, pack);
+    }
   }
-
-  return replaceDraftEnquiries(
-    rfqId,
-    [...packs.values()].map((pack) => ({
-      supplierId: pack.supplierId,
-      items: pack.items,
-    })),
-  );
-};
-
-export const sendVendorEnquiries = async (
-  rfqId: number,
-  userId: number,
-  enquiryIds: number[],
-): Promise<number> => {
-  return sendEnquiryEmails(rfqId, userId, enquiryIds);
+  return new Map([...packs].map(([supplierId, pack]) => [supplierId, [...pack.values()]]));
 };

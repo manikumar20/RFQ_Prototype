@@ -7,6 +7,9 @@ import {
 
 const EMAIL_BODY_MAX_CHARS = 200_000;
 const MAX_LINES_PER_SELECTION = 1000;
+const FIELD_KEY_MAX_CHARS = 100;
+const MAX_FIELDS_PER_REVIEW = 1000;
+const NOTE_MAX_CHARS = 1000;
 
 const optionalDate = z
   .string()
@@ -113,6 +116,38 @@ export const rfqIdParamsSchema = z.object({
   id: z.coerce.number().int().positive(),
 });
 
+export const rfqSnapshotParamsSchema = z.object({
+  id: z.coerce.number().int().positive(),
+  snapshotId: z.coerce.number().int().positive(),
+});
+
+/** A header field (lineItemId null) or a field on one line. */
+const fieldRef = {
+  lineItemId: z.number().int().positive().nullable(),
+  key: z.string().trim().min(1).max(FIELD_KEY_MAX_CHARS),
+};
+
+export const verifyFieldsSchema = z.object({
+  fields: z
+    .array(z.object({ ...fieldRef, value: z.string() }))
+    .min(1, "Choose a field to verify.")
+    .max(MAX_FIELDS_PER_REVIEW),
+});
+
+export const correctFieldSchema = z.object({
+  ...fieldRef,
+  value: z.unknown(),
+});
+
+export const clarificationSchema = z.object({
+  ...fieldRef,
+  note: z
+    .string()
+    .trim()
+    .min(1, "Say what has to be clarified.")
+    .max(NOTE_MAX_CHARS),
+});
+
 export const rfqDocumentGroupParamsSchema = z.object({
   id: z.coerce.number().int().positive(),
   groupId: z.string().uuid("Invalid group ID."),
@@ -125,12 +160,6 @@ export const rfqLineItemParamsSchema = z.object({
 
 export const confirmProductMatchSchema = z.object({
   optionIndex: z.number().int().min(0).default(0),
-});
-
-export const sendEnquiriesSchema = z.object({
-  enquiryIds: z
-    .array(z.number().int().positive())
-    .min(1, "Choose an enquiry to send."),
 });
 
 export const rfqOutcomeSchema = z.object({
@@ -195,4 +224,39 @@ export const listRfqsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional(),
   pageSize: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).optional(),
   sort: z.enum(["created", "activity"]).optional(),
+});
+
+const reason = z.string().trim().min(1, "Give a reason.").max(NOTE_MAX_CHARS);
+const rowId = z.number().int().positive();
+const TERM_MAX_CHARS = 500;
+
+export const supplierExceptionSchema = z.object({
+  lineItemId: rowId,
+  supplierId: rowId,
+  reason,
+});
+
+export const fieldExceptionSchema = z.object({
+  lineItemId: rowId,
+  key: z.string().min(1).max(FIELD_KEY_MAX_CHARS),
+  reason,
+});
+
+const enquiryIds = z.array(rowId).min(1, "Choose an enquiry.").max(200);
+
+export const enquiryIdsSchema = z.object({ enquiryIds });
+
+export const enquiryTermsSchema = z.object({
+  enquiryIds,
+  deadline: z
+    .string()
+    .datetime({ offset: true, message: "Enter a valid deadline." })
+    .transform((value) => new Date(value).toISOString())
+    .nullable(),
+  terms: z.object({
+    deliveryTerms: z.string().trim().max(TERM_MAX_CHARS).default(""),
+    paymentTerms: z.string().trim().max(TERM_MAX_CHARS).default(""),
+    quoteValidityDays: z.number().int().min(1).max(3650).nullable().default(null),
+    notes: z.string().trim().max(NOTE_MAX_CHARS).default(""),
+  }),
 });

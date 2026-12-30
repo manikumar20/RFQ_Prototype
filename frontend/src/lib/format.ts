@@ -14,4 +14,10 @@ export const formatTokenCost = (value: number | null | undefined) => {
 
 export const displayValue = (value: string) => value.trim() || "—";
 
+/** Null is "not stated", never zero. */
+export const money = (value: number | null) =>
+  value === null
+    ? "—"
+    : value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 export const yesNo = (value: boolean) => (value ? "Yes" : "No");

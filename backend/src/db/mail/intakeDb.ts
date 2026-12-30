@@ -1,3 +1,4 @@
+import { tokenFitsMailMode } from "../../config/env.js";
 import { INTAKE_EMAIL_STATUSES } from "../../services/mail/mailConstants.js";
 import { getPool } from "../_shared/index.js";
 import {
@@ -5,6 +6,7 @@ import {
   type ListPagingQuery,
   type PagedList,
 } from "../_shared/paging.js";
+import { openToken, sealToken } from "./tokenStore.js";
 import type {
   IntakeEmail,
   IntakeEmailStatus,
@@ -16,13 +18,14 @@ const pool = getPool();
 export const findIntakeEmail = async (
   provider: string,
   messageId: string,
-): Promise<{ status: IntakeEmailStatus; attempts: number } | undefined> => {
+): Promise<{ status: IntakeEmailStatus; attempts: number; note: string } | undefined> => {
   const { rows } = await pool.query<{
     status: IntakeEmailStatus;
     attempts: number | string;
+    note: string;
   }>(
     `
-      SELECT status, attempts
+      SELECT status, attempts, note
       FROM rfq_intake_emails
       WHERE provider = $1 AND message_id = $2
       LIMIT 1
@@ -31,7 +34,7 @@ export const findIntakeEmail = async (
   );
   const row = rows[0];
   return row
-    ? { status: row.status, attempts: Number(row.attempts) }
+    ? { status: row.status, attempts: Number(row.attempts), note: row.note }
     : undefined;
 };
 
@@ -117,6 +120,10 @@ type MailboxRow = {
   connected_by_name: string | null;
 };
 
+const MAILBOX = "rfq_intake_mailbox";
+/** The mailbox table holds a single row. */
+const MAILBOX_ID = 1;
+
 const toIso = (value: Date | string | null) => {
   if (!value) return null;
   return value instanceof Date ? value.toISOString() : String(value);
@@ -135,16 +142,17 @@ export const getIntakeMailbox = async (): Promise<IntakeMailbox | undefined> => 
   );
   const row = rows[0];
   if (!row) return undefined;
-  return {
+  const mailbox = {
     provider: row.provider,
     email: row.email,
     displayName: row.display_name,
-    accessToken: row.access_token,
-    refreshToken: row.refresh_token,
+    accessToken: openToken(MAILBOX, MAILBOX_ID, "access_token", row.access_token),
+    refreshToken: openToken(MAILBOX, MAILBOX_ID, "refresh_token", row.refresh_token),
     tokenExpiresAt: toIso(row.token_expires_at),
     connectedAt: toIso(row.connected_at) ?? "",
     connectedByName: row.connected_by_name ?? "",
   };
+  return tokenFitsMailMode(mailbox.accessToken) ? mailbox : undefined;
 };
 
 /** Connecting again (same or another account) replaces the stored mailbox. */
@@ -179,8 +187,8 @@ export const saveIntakeMailbox = async (input: {
       input.provider,
       input.email,
       input.displayName,
-      input.accessToken,
-      input.refreshToken,
+      sealToken(MAILBOX, MAILBOX_ID, "access_token", input.accessToken),
+      sealToken(MAILBOX, MAILBOX_ID, "refresh_token", input.refreshToken),
       input.tokenExpiresAt,
       input.connectedBy,
     ],
@@ -202,7 +210,11 @@ export const updateIntakeMailboxTokens = async (input: {
         updated_at = NOW()
       WHERE id = 1
     `,
-    [input.accessToken, input.refreshToken, input.tokenExpiresAt],
+    [
+      sealToken(MAILBOX, MAILBOX_ID, "access_token", input.accessToken),
+      sealToken(MAILBOX, MAILBOX_ID, "refresh_token", input.refreshToken),
+      input.tokenExpiresAt,
+    ],
   );
 };
 

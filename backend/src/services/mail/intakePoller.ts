@@ -7,20 +7,22 @@ import {
 import { noteRfqActivity } from "../../db/rfq/activityDb.js";
 import type { IntakeEmailStatus, IntakeMessage } from "../../types/mail.js";
 import { RFQ_ACTIVITY_TYPES } from "../rfq/rfqConstants.js";
-import { ensureEmailRfq } from "../rfq/rfqService.js";
+import { recordRfqEmail } from "../rfq/emailIntakeService.js";
 import { AppError, HTTP_STATUS } from "../../utils/errors/index.js";
 import {
   currentIntakeSource,
+  fetchIntakeSource,
   listIntakeMessages,
   type IntakeSource,
 } from "./intakeMailbox.js";
-import { readIntakeEmail } from "./intakeParser.js";
+import { NO_NUMBER_NOTE, readIntakeEmail } from "./intakeParser.js";
 import { INTAKE_EMAIL_STATUSES } from "./mailConstants.js";
 
 /**
- * Turns invitation emails in the common RFQ mailbox into NEW, unassigned RFQs
- * (source EMAIL). Only the RFQ is created: no documents, no extraction. An
- * email whose RFQ No. / DOC No. already exists leaves that RFQ untouched.
+ * Turns invitation emails in the common RFQ mailbox into unassigned RFQs
+ * (source EMAIL): the raw email and its attachments are kept, and extraction
+ * starts by itself. An email whose RFQ No. / DOC No. already exists is linked
+ * to that RFQ as a follow-up.
  */
 
 const MAX_ATTEMPTS = 3;
@@ -29,6 +31,9 @@ const OVERLAP_MS = 10 * 60_000;
 const HOUR_MS = 3600_000;
 // Longest subject / failure note stored per email.
 const TEXT_MAX_CHARS = 1000;
+
+const lookback = () =>
+  new Date(Date.now() - env.rfqIntakeLookbackHours * HOUR_MS).toISOString();
 
 const pollStart = async (source: IntakeSource) => {
   const resumeFrom = await intakeResumeFrom(
@@ -39,18 +44,18 @@ const pollStart = async (source: IntakeSource) => {
   if (resumeFrom) {
     return new Date(Date.parse(resumeFrom) - OVERLAP_MS).toISOString();
   }
-  return new Date(
-    Date.now() - env.rfqIntakeLookbackHours * HOUR_MS,
-  ).toISOString();
+  return lookback();
 };
 
 const processMessage = async (
   source: IntakeSource,
   message: IntakeMessage,
+  rereadSkipped: boolean,
 ): Promise<IntakeEmailStatus | null> => {
   const seen = await findIntakeEmail(source.provider, message.id);
   if (
     seen &&
+    !(rereadSkipped && seen.status === INTAKE_EMAIL_STATUSES.SKIPPED && seen.note === NO_NUMBER_NOTE) &&
     (seen.status !== INTAKE_EMAIL_STATUSES.FAILED ||
       seen.attempts >= MAX_ATTEMPTS)
   ) {
@@ -79,30 +84,30 @@ const processMessage = async (
       await record(INTAKE_EMAIL_STATUSES.SKIPPED, null, reading.note);
       return INTAKE_EMAIL_STATUSES.SKIPPED;
     }
-    const result = await ensureEmailRfq({
-      ...reading.header,
-      emailSubject: message.subject,
-      emailReceivedAt: message.receivedAt,
+    const statusOf = (created: boolean) =>
+      created ? INTAKE_EMAIL_STATUSES.CREATED : INTAKE_EMAIL_STATUSES.EXISTING;
+    const { usage } = reading;
+    const result = await recordRfqEmail({
+      provider: source.provider,
+      message,
+      source: await fetchIntakeSource(source, message.id),
+      header: reading.header,
+      headerSources: reading.sources,
+      aiCallId: reading.callId,
+      onRecorded: async ({ created, rfqId, note }) => {
+        if (usage) {
+          await noteRfqActivity(
+            rfqId,
+            RFQ_ACTIVITY_TYPES.EMAIL_FIELDS_EXTRACTED,
+            message.subject,
+            null,
+            usage,
+          );
+        }
+        await record(statusOf(created), rfqId, note.slice(0, TEXT_MAX_CHARS));
+      },
     });
-    if (!result.created) {
-      await record(
-        INTAKE_EMAIL_STATUSES.EXISTING,
-        result.rfq.id,
-        "RFQ No. / DOC No. already exists.",
-      );
-      return INTAKE_EMAIL_STATUSES.EXISTING;
-    }
-    if (reading.usage) {
-      await noteRfqActivity(
-        result.rfq.id,
-        RFQ_ACTIVITY_TYPES.EMAIL_FIELDS_EXTRACTED,
-        message.subject,
-        null,
-        reading.usage,
-      );
-    }
-    await record(INTAKE_EMAIL_STATUSES.CREATED, result.rfq.id, "");
-    return INTAKE_EMAIL_STATUSES.CREATED;
+    return statusOf(result.created);
   } catch (error) {
     console.error(`RFQ intake failed for message ${message.id}.`, error);
     await record(
@@ -126,15 +131,18 @@ export const lastIntakeCheck: {
   counts: IntakeCounts;
 } = { at: null, error: "", errorCode: "", counts: {} };
 
-const ingestRfqIntake = async (): Promise<IntakeCounts | null> => {
+const ingestRfqIntake = async (byHand: boolean): Promise<IntakeCounts | null> => {
   const source = await currentIntakeSource();
   if (!source) return null;
-  const messages = await listIntakeMessages(source, await pollStart(source));
+  // "Check now" also goes back over the RFQ emails that had no readable number.
+  const [resume, earliest] = [await pollStart(source), lookback()];
+  const since = byHand && Date.parse(earliest) < Date.parse(resume) ? earliest : resume;
+  const messages = await listIntakeMessages(source, since);
   const counts: IntakeCounts = {};
   for (const message of messages) {
     // Our own sent copies and auto-replies from the mailbox itself.
     if (message.fromEmail === source.mailbox) continue;
-    const status = await processMessage(source, message);
+    const status = await processMessage(source, message, byHand);
     if (status) counts[status] = (counts[status] ?? 0) + 1;
   }
   if (Object.keys(counts).length) {
@@ -146,10 +154,10 @@ const ingestRfqIntake = async (): Promise<IntakeCounts | null> => {
 // A slow check (many emails, Claude calls) must not overlap the next one.
 let running = false;
 
-const runCheck = async () => {
+const runCheck = async (byHand = false) => {
   running = true;
   try {
-    const counts = await ingestRfqIntake();
+    const counts = await ingestRfqIntake(byHand);
     if (counts) {
       Object.assign(lastIntakeCheck, {
         at: new Date().toISOString(),
@@ -181,7 +189,7 @@ export const checkRfqIntakeNow = async () => {
       { code: "RFQ_MAILBOX_BUSY" },
     );
   }
-  const counts = await runCheck();
+  const counts = await runCheck(true);
   if (!counts) {
     throw AppError(HTTP_STATUS.BAD_REQUEST, "Connect the RFQ mailbox first.", {
       code: "RFQ_MAILBOX_NOT_CONNECTED",

@@ -4,6 +4,11 @@ import {
   microsoftConfigured,
   microsoftRedirectUri,
 } from "../../config/env.js";
+import {
+  liveMicrosoftAuthorizeUrl,
+  liveMicrosoftCode,
+  liveMicrosoftRefresh,
+} from "../external/liveMail.js";
 import { mockSignInCode, mockTokens } from "../external/mockMail.js";
 import type { MicrosoftStatePurpose } from "../../types/mail.js";
 import { AppError, HTTP_STATUS } from "../../utils/errors/index.js";
@@ -71,9 +76,10 @@ export const microsoftStatePurpose = (state: string | undefined) => {
   }
 };
 
-/** Test mode: skips the Microsoft page and returns straight to our callback. */
+/** The Microsoft sign-in page. Test mode skips it and returns straight to our callback. */
 export const microsoftAuthorizeUrl = (state: string) => {
   requireMicrosoftConfig();
+  if (env.mailMode === "live") return liveMicrosoftAuthorizeUrl(state);
   const { userId, purpose } = verifyMicrosoftState(state);
   const params = new URLSearchParams({
     code: mockSignInCode(
@@ -84,10 +90,11 @@ export const microsoftAuthorizeUrl = (state: string) => {
   return `${microsoftRedirectUri()}?${params.toString()}`;
 };
 
-export const exchangeMicrosoftCode = async (code: string) => mockTokens(code);
+export const exchangeMicrosoftCode = async (code: string) =>
+  env.mailMode === "live" ? liveMicrosoftCode(code) : mockTokens(code);
 
 export const refreshMicrosoftToken = async (refreshToken: string) =>
-  mockTokens(refreshToken);
+  env.mailMode === "live" ? liveMicrosoftRefresh(refreshToken) : mockTokens(refreshToken);
 
 export const tokenExpiryIso = (expiresIn?: number) => {
   const seconds = Number(expiresIn);

@@ -1,4 +1,4 @@
-import { getPool } from "../../db/_shared/index.js";
+import { getPool, withTransaction } from "../../db/_shared/index.js";
 import {
   pagingFromQuery,
   type ListPagingQuery,
@@ -7,6 +7,7 @@ import {
 import type {
   MasterStatus,
   Supplier,
+  SupplierApprovalStatus,
   SupplierCapabilities,
   SupplierCapabilitiesInput,
   SupplierInput,
@@ -27,6 +28,7 @@ type SupplierRow = {
   website: string;
   email: string;
   status: MasterStatus;
+  approval_status: SupplierApprovalStatus;
 };
 
 const mapSupplier = (row: SupplierRow): Supplier => ({
@@ -44,6 +46,7 @@ const mapSupplier = (row: SupplierRow): Supplier => ({
   website: row.website ?? "",
   email: row.email ?? "",
   status: row.status,
+  approvalStatus: row.approval_status,
 });
 
 const supplierSelect = `
@@ -58,7 +61,8 @@ const supplierSelect = `
     m.name AS manufacturer_name,
     s.website,
     s.email,
-    s.status
+    s.status,
+    s.approval_status
   FROM suppliers s
   LEFT JOIN manufacturers m ON m.id = s.manufacturer_id
 `;
@@ -142,9 +146,10 @@ export const insertSupplier = async (
         manufacturer_id,
         website,
         email,
-        status
+        status,
+        approval_status
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, 'PROVISIONAL'))
       RETURNING id
     `,
     [
@@ -157,6 +162,7 @@ export const insertSupplier = async (
       input.website.trim(),
       input.email.trim(),
       input.status,
+      input.approvalStatus ?? null,
     ],
   );
   const created = await findSupplierById(Number(rows[0]?.id));
@@ -185,6 +191,7 @@ export const updateSupplier = async (
         website = $8,
         email = $9,
         status = $10,
+        approval_status = COALESCE($11, approval_status),
         updated_at = NOW()
       WHERE id = $1
     `,
@@ -199,6 +206,7 @@ export const updateSupplier = async (
       input.website.trim(),
       input.email.trim(),
       input.status,
+      input.approvalStatus ?? null,
     ],
   );
   if (!rowCount) return undefined;
@@ -245,17 +253,15 @@ export const findSupplierCapabilities = async (
   };
 };
 
-export const replaceSupplierCapabilities = async (
+export const replaceSupplierCapabilities = (
   supplierId: number,
   input: SupplierCapabilitiesInput,
-): Promise<void> => {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    await client.query(`DELETE FROM supplier_manufacturers WHERE supplier_id = $1`, [supplierId]);
-    await client.query(`DELETE FROM supplier_categories WHERE supplier_id = $1`, [supplierId]);
+): Promise<void> =>
+  withTransaction(async () => {
+    await pool.query(`DELETE FROM supplier_manufacturers WHERE supplier_id = $1`, [supplierId]);
+    await pool.query(`DELETE FROM supplier_categories WHERE supplier_id = $1`, [supplierId]);
     for (const maker of input.manufacturers) {
-      await client.query(
+      await pool.query(
         `
           INSERT INTO supplier_manufacturers (supplier_id, manufacturer_id, spares_authorized)
           VALUES ($1, $2, $3)
@@ -265,16 +271,9 @@ export const replaceSupplierCapabilities = async (
       );
     }
     for (const category of input.categories) {
-      await client.query(
+      await pool.query(
         `INSERT INTO supplier_categories (supplier_id, category) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
         [supplierId, category.trim().toUpperCase()],
       );
     }
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-};
+  });

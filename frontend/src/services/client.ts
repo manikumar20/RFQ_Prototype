@@ -102,7 +102,7 @@ export const apiRequest = async <T>(
   return data as T;
 };
 
-export const apiDownload = async (path: string, fileName: string) => {
+const fetchFile = async (path: string) => {
   const token = getAccessToken();
   const headers: Record<string, string> = {};
   if (token) {
@@ -121,11 +121,36 @@ export const apiDownload = async (path: string, fileName: string) => {
     throw new ApiError("Download failed", response.status);
   }
 
-  const blob = await response.blob();
-  const objectUrl = URL.createObjectURL(blob);
+  return response.blob();
+};
+
+export const apiDownload = async (path: string, fileName: string) => {
+  const objectUrl = URL.createObjectURL(await fetchFile(path));
   const link = document.createElement("a");
   link.href = objectUrl;
   link.download = fileName;
   link.click();
   URL.revokeObjectURL(objectUrl);
+};
+
+/** Time a new browser tab gets to load a file before its address is released. */
+const OPEN_FILE_MS = 60_000;
+
+/** Shows a PDF in a new browser tab, at the given page. */
+export const apiOpenPdf = async (path: string, page: number | null) => {
+  // Opened before the request, or the browser blocks it as a pop-up.
+  const view = window.open("", "_blank");
+  if (!view) throw new ApiError("Allow pop-ups to open the document.", 0);
+  try {
+    const file = await fetchFile(path);
+    // The type is fixed, so a file can never run as a web page in this app.
+    const objectUrl = URL.createObjectURL(
+      new Blob([file], { type: "application/pdf" }),
+    );
+    view.location.href = page ? `${objectUrl}#page=${page}` : objectUrl;
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), OPEN_FILE_MS);
+  } catch (error) {
+    view.close();
+    throw error;
+  }
 };

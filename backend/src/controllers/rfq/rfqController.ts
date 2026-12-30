@@ -3,7 +3,15 @@ import path from "node:path";
 import type { Request, Response } from "express";
 import { getAuthUser } from "../../middleware/auth.middleware.js";
 import { rfqDocumentUploadRoot } from "../../middleware/rfqDocumentUpload.js";
+import { storedFilePath } from "../../services/rfq/documentFiles.js";
+import type { FieldRef } from "../../services/rfq/specReviewService.js";
 import {
+  correctRfqField,
+  extractRfqDocument,
+  getRawEmailFile,
+  getSpecReview,
+  requestRfqClarification,
+  verifyRfqFields,
   addLineItem,
   addRfqDocument,
   addRfqDocumentGroup,
@@ -94,8 +102,90 @@ export const handleSetRfqOutcome = async (
 };
 
 export const handleDeleteRfq = async (request: Request, response: Response) => {
-  await removeRfq(Number(request.params.id));
+  await removeRfq(Number(request.params.id), getAuthUser(request));
   response.status(HTTP_STATUS.NO_CONTENT).send();
+};
+
+export const handleGetSpecReview = async (
+  request: Request,
+  response: Response,
+) => {
+  response.json(
+    await getSpecReview(Number(request.params.id), getAuthUser(request)),
+  );
+};
+
+export const handleVerifyFields = async (
+  request: Request,
+  response: Response,
+) => {
+  const { fields } = request.body as {
+    fields: (FieldRef & { value: string })[];
+  };
+  response.json(
+    await verifyRfqFields(
+      Number(request.params.id),
+      fields,
+      getAuthUser(request),
+    ),
+  );
+};
+
+export const handleCorrectField = async (
+  request: Request,
+  response: Response,
+) => {
+  response.json(
+    await correctRfqField(
+      Number(request.params.id),
+      request.body as FieldRef & { value?: unknown },
+      getAuthUser(request),
+    ),
+  );
+};
+
+export const handleRequestClarification = async (
+  request: Request,
+  response: Response,
+) => {
+  response.json(
+    await requestRfqClarification(
+      Number(request.params.id),
+      request.body as FieldRef & { note: string },
+      getAuthUser(request),
+    ),
+  );
+};
+
+export const handleExtractRfqDocument = async (
+  request: Request,
+  response: Response,
+) => {
+  response.json(
+    await extractRfqDocument(
+      Number(request.params.id),
+      Number(request.params.documentId),
+      getAuthUser(request),
+    ),
+  );
+};
+
+export const handleDownloadRawEmail = async (
+  request: Request,
+  response: Response,
+) => {
+  const storedName = await getRawEmailFile(
+    Number(request.params.id),
+    Number(request.params.snapshotId),
+    getAuthUser(request),
+  );
+  const filePath = storedFilePath(storedName);
+  if (!fs.existsSync(filePath)) {
+    throw AppError(HTTP_STATUS.NOT_FOUND, "The original email is missing.", {
+      code: "DOCUMENT_FILE_MISSING",
+    });
+  }
+  response.download(filePath, "Original email.eml");
 };
 
 export const handleAssignRfqs = async (

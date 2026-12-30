@@ -25,6 +25,56 @@ export type EnquiryReply = {
   bodyText: string;
   aiSummary: string;
   receivedAt: string | null;
+  /** Arrived after the deadline the supplier was given. */
+  isLate: boolean;
+  /** The newer reply that replaces this one. */
+  supersededBy: number | null;
+  attachments: ReplyAttachment[];
+};
+
+export type ReplyAttachment = {
+  id: number;
+  fileName: string;
+  /** nth file of this name from the supplier on this enquiry. */
+  version: number;
+  size: number;
+  /** False when the file was refused; `note` says why. */
+  saved: boolean;
+  note: string;
+};
+
+export type SavedReplyFile = {
+  fileName: string;
+  contentType: string;
+  size: number;
+  hash: string;
+  /** Empty when the file was refused. */
+  storedName: string;
+  note: string;
+};
+
+export type InboxFacts = {
+  id: string;
+  fromEmail: string;
+  subject: string;
+  bodyText: string;
+  receivedAt: string | null;
+};
+
+/** A possible supplier reply that a person has to place. */
+export type TriageItem = {
+  id: number;
+  userId: number;
+  mailboxName: string;
+  messageId: string;
+  fromEmail: string;
+  subject: string;
+  bodyText: string;
+  receivedAt: string | null;
+  reason: string;
+  candidateEnquiryIds: number[];
+  status: "OPEN" | "LINKED" | "DISMISSED";
+  attachments: ReplyAttachment[];
 };
 
 /** CREATED: new RFQ. EXISTING: RFQ No. / DOC No. already on an RFQ. */
@@ -44,8 +94,22 @@ export type IntakeMessage = {
   id: string;
   subject: string;
   fromEmail: string;
+  /** Whole body as text, with its line breaks. */
   bodyText: string;
   receivedAt: string | null;
+};
+
+export type IntakeAttachment = {
+  name: string;
+  contentType: string;
+  content: Buffer;
+};
+
+/** The parts of an email that are fetched only when it becomes an RFQ. */
+export type IntakeMessageSource = {
+  /** The email exactly as received (MIME). */
+  raw: Buffer;
+  attachments: IntakeAttachment[];
 };
 
 /** Common RFQ mailbox connected from Settings by a Super Admin. */

@@ -114,7 +114,7 @@ export const RfqLineItemsPanel = ({
         message={
           extracting || rfqStatus === RFQ_STATUSES.EXTRACTION
             ? "Line items appear on this ticket when extraction finishes."
-            : "Upload and extract documents first. Matching and suppliers come after review."
+            : "Upload a document, or use Add line item to type them."
         }
       />
     );

@@ -1,10 +1,14 @@
 import {
+  BadgeCheck,
   Building2,
+  Coins,
   Factory,
   History,
   Inbox,
+  LayoutDashboard,
   LayoutTemplate,
   ListTodo,
+  MailQuestion,
   Package,
   Users,
 } from "lucide-react";
@@ -12,6 +16,7 @@ import { PATH_PREFIXES, PATHS } from "@/constants/paths";
 import { RFQ_QUEUE_VIEWS } from "@/constants/rfq";
 import {
   ADMIN_ROLES,
+  ALL_ROLES,
   USER_ONLY_ROLES,
   isAdminRole,
   SUPER_ADMIN_ROLES,
@@ -19,6 +24,13 @@ import {
 } from "@/constants/roles";
 
 export const APP_NAV = [
+  {
+    id: "dashboard",
+    label: "Dashboard",
+    to: PATHS.DASHBOARD,
+    icon: LayoutDashboard,
+    roles: ALL_ROLES,
+  },
   {
     id: RFQ_QUEUE_VIEWS.UNASSIGNED,
     label: "Incoming RFQs",
@@ -41,6 +53,20 @@ export const APP_NAV = [
     roles: ADMIN_ROLES,
   },
   {
+    id: "approvals",
+    label: "Approvals",
+    to: PATHS.APPROVALS,
+    icon: BadgeCheck,
+    roles: ALL_ROLES,
+  },
+  {
+    id: "replies",
+    label: "Unplaced replies",
+    to: PATHS.REPLIES,
+    icon: MailQuestion,
+    roles: ALL_ROLES,
+  },
+  {
     id: "suppliers",
     label: "Suppliers",
     to: PATHS.SUPPLIERS,
@@ -59,6 +85,13 @@ export const APP_NAV = [
     label: "Products",
     to: PATHS.PRODUCTS,
     icon: Package,
+    roles: ADMIN_ROLES,
+  },
+  {
+    id: "exchange-rates",
+    label: "Exchange rates",
+    to: PATHS.EXCHANGE_RATES,
+    icon: Coins,
     roles: ADMIN_ROLES,
   },
   {
@@ -115,7 +148,7 @@ export const backPathForPath = (
 export const titleForPath = (pathname: string) => {
   const exact = APP_NAV.find((item) => item.to === pathname);
   if (exact) return exact.label;
-  if (pathname === PATHS.DASHBOARD) return "Dashboard";
+
   if (pathname === PATHS.RFQ_NEW) return "Create RFQ";
   if (pathname === PATHS.SUPPLIER_NEW) return "Add Supplier";
   if (pathname === PATHS.MANUFACTURER_NEW) return "Add Manufacturer";

@@ -20,7 +20,7 @@ const required = (name: string): string => {
 };
 
 const ENV_DEFAULTS = {
-  ANTHROPIC_MODEL: "claude-sonnet-4-5",
+  ANTHROPIC_MODEL: "claude-sonnet-5-6",
   /** Header, email and field-suggestion reads use the faster model. */
   FAST_MODEL: "claude-haiku-5-5",
   MAIL_POLL_MS: 120000,
@@ -47,25 +47,34 @@ const aiMode =
     ? AI_MODES.LIVE
     : AI_MODES.MOCK;
 
-/** Mail is always simulated in this prototype, so no email credentials are read. */
+/** Simulated unless MAIL_MODE=live. Live sends real email from the connected mailbox. */
+const mailMode = optional("MAIL_MODE", "mock").toLowerCase() === "live" ? "live" : "mock";
+
+/** Simulated services take any credential, so the real ones are not read. */
 const TEST_MODE_CREDENTIAL = "test-mode";
+const mailCredential = (name: string) =>
+  mailMode === "live" ? optional(name) : TEST_MODE_CREDENTIAL;
 
 export const env = {
   aiMode,
+  mailMode: mailMode as "mock" | "live",
   nodeEnv: required("NODE_ENV"),
   port: Number(required("PORT")),
   corsOrigins: parseOrigins(required("CORS_ORIGIN")),
   databaseUrl: required("DATABASE_URL"),
   jwtSecret: required("JWT_SECRET"),
   jwtExpiresIn: required("JWT_EXPIRES_IN"),
+  /** 32 random bytes in base64; the server does not start without it. */
+  tokenEncryptionKey: optional("TOKEN_ENCRYPTION_KEY"),
   isProduction: required("NODE_ENV") === "production",
   anthropicApiKey:
     aiMode === AI_MODES.LIVE
       ? optional("ANTHROPIC_API_KEY")
       : TEST_MODE_CREDENTIAL,
   anthropicModel: optional("ANTHROPIC_MODEL", ENV_DEFAULTS.ANTHROPIC_MODEL),
-  microsoftClientId: TEST_MODE_CREDENTIAL,
-  microsoftClientSecret: TEST_MODE_CREDENTIAL,
+  microsoftClientId: mailCredential("MICROSOFT_CLIENT_ID"),
+  microsoftClientSecret: mailCredential("MICROSOFT_CLIENT_SECRET"),
+  microsoftTenantId: optional("MICROSOFT_TENANT_ID") || "common",
   microsoftRedirectUri: optional("MICROSOFT_REDIRECT_URI"),
   mailPollMs:
     Number(optional("MAIL_POLL_MS", String(ENV_DEFAULTS.MAIL_POLL_MS))) ||
@@ -82,8 +91,8 @@ export const env = {
         String(ENV_DEFAULTS.RFQ_INTAKE_LOOKBACK_HOURS),
       ),
     ) || ENV_DEFAULTS.RFQ_INTAKE_LOOKBACK_HOURS,
-  googleClientId: TEST_MODE_CREDENTIAL,
-  googleClientSecret: TEST_MODE_CREDENTIAL,
+  googleClientId: mailCredential("GOOGLE_CLIENT_ID"),
+  googleClientSecret: mailCredential("GOOGLE_CLIENT_SECRET"),
   googleRedirectUri: optional("GOOGLE_REDIRECT_URI"),
   headerExtractionModel: optional(
     "HEADER_EXTRACTION_MODEL",
@@ -102,9 +111,15 @@ export const env = {
       ),
     ) || ENV_DEFAULTS.CLAUDE_MAX_CONCURRENCY,
   ),
+  /** Folder for uploaded files; empty means backend/uploads/rfqs. */
+  uploadDir: optional("UPLOAD_DIR"),
   resumeExtractionsOnStart:
     optional("RESUME_EXTRACTIONS_ON_START", "true").toLowerCase() !== "false",
 } as const;
+
+/** A connection made in the other mail mode does not count as connected. */
+export const tokenFitsMailMode = (accessToken: string) =>
+  accessToken.startsWith("mock-") === (env.mailMode === "mock");
 
 export const microsoftRedirectUri = () =>
   env.microsoftRedirectUri ||

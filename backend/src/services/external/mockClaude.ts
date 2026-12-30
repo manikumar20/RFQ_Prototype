@@ -1,5 +1,10 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { FIELD_LEVELS, listFieldCatalog } from "../../config/fieldCatalog.js";
+import { LINE_TAG } from "../rfq/documentLines.js";
+import {
+  lineFieldValues,
+  valueInText,
+} from "../rfq/fieldEvidence.js";
 import {
   columnKeyFor,
   normalText,
@@ -65,17 +70,72 @@ const extraValues = (
     }),
   );
 
+type TaggedLine = { tag: string; text: string };
+
+const taggedLines = (document: string): TaggedLine[] =>
+  document.split("\n").flatMap((line) => {
+    const tag = LINE_TAG.exec(line);
+    return tag ? [{ tag: `L${tag[1]}`, text: line.slice(tag[0].length) }] : [];
+  });
+
+const withoutTags = (document: string) =>
+  document
+    .split("\n")
+    .map((line) => line.replace(LINE_TAG, ""))
+    .join("\n");
+
+/** The rules either read a value or leave it empty, so one figure fits all. */
+const MOCK_CONFIDENCE = 0.9;
+/** How far below its first line a buy line's other values are looked for. */
+const BLOCK_LINES = 40;
+
+const sourcesFor = (
+  values: Record<string, string>,
+  block: TaggedLine[],
+  document: TaggedLine[],
+) =>
+  Object.entries(values).flatMap(([key, value]) => {
+    const holds = (line: TaggedLine) => valueInText(key, value, line.text);
+    const found = block.find(holds) ?? document.find(holds);
+    return found ? [`${key} ${found.tag} ${MOCK_CONFIDENCE}`] : [];
+  });
+
 const lineItems = (params: Params) => {
   const { document } = promptParts(params);
+  const tagged = taggedLines(document);
   const schemas = extraSchemas(params.tools?.[0] as Anthropic.Tool | undefined);
   const hasExtras = Object.keys(schemas).length > 0;
+  let from = 0;
   return {
-    items: parseBuyLines(document).map(({ labelled, ...item }) => ({
-      ...item,
-      ...(hasExtras ? { extraFields: extraValues(schemas, labelled) } : {}),
-    })),
+    items: parseBuyLines(withoutTags(document)).map(({ labelled, ...read }) => {
+      const item = {
+        ...read,
+        ...(hasExtras ? { extraFields: extraValues(schemas, labelled) } : {}),
+      };
+      const start = tagged.findIndex(
+        (line, index) =>
+          index >= from &&
+          valueInText("short_description", item.description, line.text),
+      );
+      if (start >= 0) from = start + 1;
+      const block =
+        start >= 0 ? tagged.slice(start, start + BLOCK_LINES) : tagged;
+      return { ...item, sources: sourcesFor(lineFieldValues(item), block, tagged) };
+    }),
   };
 };
+
+const withHeaderSources = (
+  values: Record<string, string>,
+  document: string,
+) => ({
+  ...values,
+  sources: sourcesFor(
+    Object.fromEntries(Object.entries(values).filter(([, value]) => value)),
+    [],
+    taggedLines(document),
+  ),
+});
 
 type PickItem = {
   key: string;
@@ -186,6 +246,50 @@ const fieldSuggestions = (document: string) => {
   return { matched, suggested };
 };
 
+/** Reads the quotation the simulated suppliers send (see mockMail.ts). */
+const quote = (document: string) => {
+  const rows = document.split("\n").map((line) => line.split("\t").map((cell) => cell.trim()));
+  const head = rows.findIndex((row) => row.some((cell) => /^unit price$/i.test(cell)));
+  const column = (label: RegExp) => (rows[head] ?? []).findIndex((cell) => label.test(cell));
+  const at = {
+    item: column(/^item$/i),
+    unitPrice: column(/^unit price$/i),
+    quantity: column(/^qty$/i),
+    unit: column(/^unit$/i),
+    leadTimeDays: column(/^lead time/i),
+    deviation: column(/^deviation/i),
+    currency: column(/^currency$/i),
+  };
+  const body = head < 0 ? [] : rows.slice(head + 1);
+  const end = body.findIndex((row) => !row[at.item]);
+  const items = body.slice(0, end < 0 ? undefined : end);
+  const term = (label: string) =>
+    rows.find((row) => row[0]?.toLowerCase() === label.toLowerCase())?.[1] ?? "";
+  const { currency, ...cells } = at;
+  return {
+    currency: items[0]?.[currency] ?? "",
+    validUntil: term("Valid until"),
+    deliveryTerms: term("Delivery terms"),
+    paymentTerms: term("Payment terms"),
+    freight: term("Freight"),
+    taxes: term("Duties and taxes"),
+    exclusions: term("Exclusions"),
+    lines: items.map((row) =>
+      Object.fromEntries(Object.entries(cells).map(([key, index]) => [key, row[index] ?? ""])),
+    ),
+  };
+};
+
+const RESULTS_MARK = "Results:\n";
+
+/** The best supplier of each line, taken from the results in the prompt. */
+const rankingText = (prompt: string) =>
+  `[Test mode] ${prompt
+    .slice(prompt.indexOf(RESULTS_MARK) + RESULTS_MARK.length)
+    .split("\n")
+    .map((line) => `${line.replaceAll("; ", ". ")}.`)
+    .join("\n")}`;
+
 const REPLY_BODY_MARK = "Email:\n";
 
 const replySummary = (prompt: string) => {
@@ -200,13 +304,25 @@ const toolAnswer = (name: string, params: Params): unknown => {
     case "save_line_items":
       return lineItems(params);
     case "save_rfq_header":
-      return parseHeader(document);
-    case "save_rfq_email":
-      return rfqEmail(prompt);
+      return withHeaderSources(
+        {
+          ...Object.fromEntries(
+            listFieldCatalog(FIELD_LEVELS.RFQ).map((field) => [field.key, ""]),
+          ),
+          ...parseHeader(withoutTags(document)),
+        },
+        document,
+      );
+    case "save_rfq_email": {
+      const { is_rfq, ...fields } = rfqEmail(withoutTags(prompt));
+      return { is_rfq, ...withHeaderSources(fields, prompt) };
+    }
     case "pick_catalog_matches":
       return catalogPicks(prompt);
+    case "save_quote":
+      return quote(document);
     case "save_field_suggestions":
-      return fieldSuggestions(document);
+      return fieldSuggestions(withoutTags(document));
     default:
       throw new Error(`Test-mode AI has no rule for ${name}.`);
   }
@@ -216,7 +332,7 @@ const toMessage = (params: Params) => {
   const { document, prompt } = promptParts(params);
   const tool = params.tools?.[0] as Anthropic.Tool | undefined;
   const input = tool ? toolAnswer(tool.name, params) : undefined;
-  const text = tool ? "" : replySummary(prompt);
+  const text = tool ? "" : prompt.includes(RESULTS_MARK) ? rankingText(prompt) : replySummary(prompt);
   return {
     id: "msg_mock",
     type: "message",

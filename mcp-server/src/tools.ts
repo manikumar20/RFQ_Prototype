@@ -602,9 +602,48 @@ export const registerTools = (server: McpServer): number => {
       itemCount: enquiry.items.length,
     })),
   });
+  // Approving is left to people in the app; no tool does it.
+  read(
+    "get_sourcing_status",
+    "Supplier eligibility with reasons and scores, exceptions, shortlist approval, and the version, approval and delivery of each enquiry of an RFQ.",
+    { rfqId: id("RFQ ID") },
+    ({ rfqId }) => api("GET", `/rfqs/${rfqId}/sourcing`),
+  );
+  write(
+    "submit_shortlist",
+    "Send the ticked suppliers of an RFQ to the approver. Approval itself is done by a person in the app.",
+    { rfqId: id("RFQ ID") },
+    async ({ rfqId }) => `Submit the supplier shortlist of ${rfqName(await getRfq(rfqId))} for approval.`,
+    ({ rfqId }) => api("POST", `/rfqs/${rfqId}/shortlist/submit`),
+  );
+  write(
+    "set_enquiry_terms",
+    "Set the quote deadline and terms of enquiries. Changing an enquiry that was submitted or approved makes a new version that needs approval again.",
+    {
+      rfqId: id("RFQ ID"),
+      enquiryIds: z.array(id("Enquiry ID")).min(1),
+      deadline: z.string().datetime({ offset: true }).describe("ISO time with zone"),
+      deliveryTerms: z.string().default(""),
+      paymentTerms: z.string().default(""),
+      quoteValidityDays: z.number().int().positive().nullable().default(null),
+      notes: z.string().default(""),
+    },
+    async ({ rfqId, enquiryIds, deadline }) =>
+      `Set the deadline ${deadline} and the terms of ${enquiryIds.length} enquiries on ${rfqName(await getRfq(rfqId))}.`,
+    ({ rfqId, enquiryIds, deadline, ...terms }) =>
+      api("PUT", `/rfqs/${rfqId}/enquiries/terms`, { enquiryIds, deadline, terms }),
+  );
+  write(
+    "submit_enquiries",
+    "Send prepared enquiries to the approver. Each needs a deadline first.",
+    { rfqId: id("RFQ ID"), enquiryIds: z.array(id("Enquiry ID")).min(1) },
+    async ({ rfqId, enquiryIds }) =>
+      `Submit ${enquiryIds.length} enquiries of ${rfqName(await getRfq(rfqId))} for approval.`,
+    ({ rfqId, enquiryIds }) => api("POST", `/rfqs/${rfqId}/enquiries/submit`, { enquiryIds }),
+  );
   write(
     "create_enquiry",
-    "Build draft enquiries for all ticked suppliers of an RFQ. Nothing is sent.",
+    "Prepare draft enquiries for the approved supplier shortlist of an RFQ, or bring them up to date. Fails until the shortlist is approved in the app. Nothing is sent.",
     { rfqId: id("RFQ ID") },
     async ({ rfqId }) =>
       `Build draft enquiries for the ticked suppliers of ${rfqName(await getRfq(rfqId))}. Nothing is sent.`,
@@ -612,7 +651,7 @@ export const registerTools = (server: McpServer): number => {
   );
   write(
     "send_enquiry",
-    "Email enquiries to suppliers from the signed-in user's Outlook, which must be connected in the app. Also resends one already sent. In this prototype the email is simulated.",
+    "Email enquiries to suppliers from the signed-in user's Outlook, which must be connected in the app. Works only for approved enquiries; a version is never sent twice. The email is real when the app runs with MAIL_MODE=live, otherwise simulated.",
     { rfqId: id("RFQ ID"), enquiryIds: z.array(id("Enquiry ID")).min(1) },
     async ({ rfqId, enquiryIds }) => {
       const rfq = await getRfq(rfqId);
@@ -620,7 +659,7 @@ export const registerTools = (server: McpServer): number => {
         const enquiry = rfq.enquiries.find((item: Json) => item.id === enquiryId);
         if (!enquiry) throw new Error(`Enquiry ${enquiryId} is not on ${rfq.internalId}.`);
         const { email } = await supplierOf(enquiry.supplierId);
-        return `- ${enquiry.supplierName} <${email || "NO EMAIL SAVED"}>, ${enquiry.items.length} items${enquiry.status === "SENT" ? " (sent before, will be resent)" : ""}`;
+        return `- ${enquiry.supplierName} <${email || "NO EMAIL SAVED"}>, ${enquiry.items.length} items`;
       }));
       return `SEND EMAIL for ${rfqName(rfq)} to:\n${lines.join("\n")}`;
     },

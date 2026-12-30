@@ -1,15 +1,24 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { createClaudeClient } from "../external/claudeClient.js";
+
 import { z } from "zod";
 import { env } from "../../config/env.js";
 import type { IntakeMessage } from "../../types/mail.js";
 import type { EmailRfqInput } from "../../types/rfq.js";
 import {
-  CLAUDE_MAX_RETRIES,
-  CLAUDE_TIMEOUT_MS,
-  withClaudeSlot,
-} from "../rfq/claudeLimiter.js";
+  EVIDENCE_ORIGINS,
+  SOURCE_CHECKS,
+  type FieldSource,
+} from "../../types/evidence.js";
+import { callModel } from "../ai/callModel.js";
+import { taggedText, type DocumentLine } from "../rfq/documentLines.js";
 import type { ExtractionTokenUsage } from "../rfq/extractionTokens.js";
+import {
+  parseSources,
+  resolveSource,
+  SOURCES_PROMPT,
+  sourcesSchema,
+} from "../rfq/fieldEvidence.js";
+import { MAIL_BODY_MAX_CHARS } from "./mailConstants.js";
 
 /**
  * Reads an email from the common RFQ mailbox into the manual RFQ form fields.
@@ -23,12 +32,23 @@ export type IntakeHeader = Omit<
   "emailSubject" | "emailReceivedAt"
 >;
 
-export type IntakeReading =
-  | { header: IntakeHeader; usage: ExtractionTokenUsage | null }
-  | { header: null; note: string; usage: ExtractionTokenUsage | null };
+type AiReading = { usage: ExtractionTokenUsage | null; callId: number | null };
+
+export type IntakeReading = AiReading &
+  (
+    | {
+        header: IntakeHeader;
+        /** Where each filled field was read; keys are IntakeHeader names. */
+        sources: FieldSource[];
+      }
+    | { header: null; note: string }
+  );
+
+const NOT_READ: AiReading = { usage: null, callId: null };
 
 const TOOL_NAME = "save_rfq_email";
-const MAX_OUTPUT_TOKENS = 1_000;
+const PROMPT_VERSION = "2026-12-29.1";
+const MAX_OUTPUT_TOKENS = 4_000;
 const FIELD_MAX_CHARS = 500;
 const NUMBER_MAX_CHARS = 100;
 const ADDRESS_MAX_CHARS = 2000;
@@ -36,6 +56,12 @@ const ADDRESS_MAX_CHARS = 2000;
 // Prefixes are kept as written: RFQ6000151121, PR10201439. Our own internal
 // ids ("RFQ-1001") have a hyphen and never match.
 const RFQ_NUMBER = /\bRFQ\d{5,}\b/i;
+/** "RFQ No: 77812", "RFQ #A17". */
+const RFQ_NUMBER_LABELLED =
+  /\bRFQ(?:\s*(?:No|Number|Ref|Reference)\b\.?\s*[:#]?|\s*[:#])\s*(?!RFQ-)([A-Z0-9][A-Z0-9/_-]*\d[A-Z0-9/_-]*|\d)/i;
+/** "RFQ TEST-001", "RFQ 2027/044"; not "RFQ 2in valves" or "RFQ due 8 January". */
+const RFQ_NUMBER_AFTER =
+  /\bRFQ\s+(?!RFQ-)([A-Z]{2,}[-/_][A-Z0-9/_-]*\d[A-Z0-9/_-]*|\d{4}[-/_]\d[A-Z0-9/_-]*|\d{5,})\b/i;
 const DOC_NUMBER = /\bPR\d{5,}\b/i;
 const INVITATION =
   /^(?:\s*(?:re|fw|fwd)\s*:\s*)*(.+?)\s+has\s+(?:invited you to participate in|updated|changed|extended|amended)\s+(?:an?\s+|the\s+)?event\b/i;
@@ -56,13 +82,22 @@ const emptyHeader = (): IntakeHeader => ({
   deliveryLocation: "",
 });
 
+const rfqNumberIn = (subject: string) =>
+  RFQ_NUMBER.exec(subject)?.[0] ??
+  RFQ_NUMBER_LABELLED.exec(subject)?.[1] ??
+  RFQ_NUMBER_AFTER.exec(subject)?.[1] ??
+  "";
+
+/** Why an RFQ email was skipped; "Check now" reads these again. */
+export const NO_NUMBER_NOTE = "No RFQ No. or DOC No. found.";
+
 type SubjectFields = Pick<
   IntakeHeader,
   "customerRfqNumber" | "docNumber" | "customer"
 >;
 
 export const parseIntakeSubject = (subject: string): SubjectFields => ({
-  customerRfqNumber: RFQ_NUMBER.exec(subject)?.[0].toUpperCase() ?? "",
+  customerRfqNumber: rfqNumberIn(subject).toUpperCase(),
   docNumber: DOC_NUMBER.exec(subject)?.[0].toUpperCase() ?? "",
   customer: INVITATION.exec(subject)?.[1].trim() ?? "",
 });
@@ -86,10 +121,24 @@ const FIELDS: Record<keyof IntakeHeader | "is_rfq", string> = {
   deliveryAddress: "Full delivery address.",
 };
 
+/** The subject is the first line, so L1 always means the subject. */
+const emailLines = (message: IntakeMessage): DocumentLine[] => [
+  { text: message.subject, page: null, location: "Email subject" },
+  ...message.bodyText
+    .slice(0, MAIL_BODY_MAX_CHARS)
+    .split("\n")
+    .map((line) => ({ text: line, page: null, location: "Email body" })),
+];
+
+const emailSchema = z
+  .object({ is_rfq: z.enum(["yes", "no"]), sources: z.array(z.string()) })
+  .catchall(z.string());
+
 const extractWithClaude = async (
   message: IntakeMessage,
-): Promise<{ raw: Record<string, unknown>; usage: ExtractionTokenUsage }> => {
-  const model = env.headerExtractionModel;
+  lines: DocumentLine[],
+) => {
+  const fieldKeys = Object.keys(FIELDS).filter((key) => key !== "is_rfq");
   const tool: Anthropic.Tool = {
     name: TOOL_NAME,
     description: "Save the RFQ fields read from the email.",
@@ -97,55 +146,37 @@ const extractWithClaude = async (
     input_schema: {
       type: "object",
       additionalProperties: false,
-      properties: Object.fromEntries(
-        Object.entries(FIELDS).map(([key, description]) => [
-          key,
-          key === "is_rfq"
-            ? { type: "string", enum: ["yes", "no"], description }
-            : { type: "string", description },
-        ]),
-      ),
-      required: Object.keys(FIELDS),
+      properties: {
+        ...Object.fromEntries(
+          Object.entries(FIELDS).map(([key, description]) => [
+            key,
+            key === "is_rfq"
+              ? { type: "string", enum: ["yes", "no"], description }
+              : { type: "string", description },
+          ]),
+        ),
+        sources: sourcesSchema(fieldKeys),
+      },
+      required: [...Object.keys(FIELDS), "sources"],
     },
   };
-  const client = createClaudeClient({ timeout: CLAUDE_TIMEOUT_MS,
-    maxRetries: CLAUDE_MAX_RETRIES,
+  return callModel({
+    purpose: "rfq_email",
+    promptVersion: PROMPT_VERSION,
+    model: env.headerExtractionModel,
+    maxTokens: MAX_OUTPUT_TOKENS,
+    effort: "low",
+    output: { tool, schema: emailSchema },
+    rfqId: null,
+    content: [
+      "This email arrived in our common RFQ mailbox. We are the supplier being invited; we are never the customer.",
+      `Read it and call ${TOOL_NAME} once. Use an empty string for any field the email does not show. Never guess.`,
+      SOURCES_PROMPT,
+      `From: ${message.fromEmail}`,
+      `Subject: ${message.subject}`,
+      `The email, one tagged line each (L1 is the subject):\n${taggedText(lines)}`,
+    ].join("\n\n"),
   });
-  const response = await withClaudeSlot(() =>
-    client.messages.create({
-      model,
-      max_tokens: MAX_OUTPUT_TOKENS,
-      output_config: { effort: "low" },
-      tools: [tool],
-      tool_choice: { type: "auto" },
-      messages: [
-        {
-          role: "user",
-          content: [
-            "This email arrived in our common RFQ mailbox. We are the supplier being invited; we are never the customer.",
-            `Read it and call ${TOOL_NAME} once. Use an empty string for any field the email does not show. Never guess.`,
-            `From: ${message.fromEmail}`,
-            `Subject: ${message.subject}`,
-            `Body:\n${message.bodyText}`,
-          ].join("\n\n"),
-        },
-      ],
-    }),
-  );
-  const call = response.content.find(
-    (block) => block.type === "tool_use" && block.name === TOOL_NAME,
-  );
-  return {
-    raw:
-      call && call.type === "tool_use"
-        ? ((call.input ?? {}) as Record<string, unknown>)
-        : {},
-    usage: {
-      inputTokens: response.usage.input_tokens ?? 0,
-      outputTokens: response.usage.output_tokens ?? 0,
-      model,
-    },
-  };
 };
 
 const text = (value: unknown, max = FIELD_MAX_CHARS) =>
@@ -189,6 +220,33 @@ const mergeHeaders = (
   return merged;
 };
 
+/** Subject numbers were matched by pattern; the rest was read by the model. */
+const headerSources = (
+  header: IntakeHeader,
+  fromSubject: SubjectFields,
+  cited: string[],
+  lines: DocumentLine[],
+): FieldSource[] => {
+  const refs = new Map(parseSources(cited).map((source) => [source.key, source]));
+  return Object.entries(header).flatMap(([key, value]) => {
+    if (!value) return [];
+    if (key in fromSubject && fromSubject[key as keyof SubjectFields]) {
+      return [
+        {
+          key,
+          origin: EVIDENCE_ORIGINS.RULE,
+          page: null,
+          location: "Email subject",
+          span: lines[0]?.text ?? null,
+          sourceCheck: SOURCE_CHECKS.FOUND,
+          confidence: 1,
+        },
+      ];
+    }
+    return [resolveSource(refs.get(key), key, value, lines)];
+  });
+};
+
 export const readIntakeEmail = async (
   message: IntakeMessage,
 ): Promise<IntakeReading> => {
@@ -198,25 +256,28 @@ export const readIntakeEmail = async (
   );
 
   if (CANCELLED.test(message.subject)) {
-    return { header: null, note: "Cancellation notice.", usage: null };
+    return { header: null, note: "Cancellation notice.", ...NOT_READ };
   }
   if (
     !subjectHasNumber &&
     !fromSubject.customer &&
     !RFQ_HINT.test(`${message.subject}\n${message.bodyText}`)
   ) {
-    return { header: null, note: "Not an RFQ email.", usage: null };
+    return { header: null, note: "Not an RFQ email.", ...NOT_READ };
   }
 
   let fromBody = emptyHeader();
   let isRfq = subjectHasNumber;
-  let usage: ExtractionTokenUsage | null = null;
+  let read = NOT_READ;
+  let cited: string[] = [];
+  const lines = emailLines(message);
   if (env.anthropicApiKey) {
     try {
-      const extracted = await extractWithClaude(message);
-      usage = extracted.usage;
-      fromBody = cleanHeader(extracted.raw);
-      isRfq = subjectHasNumber || text(extracted.raw.is_rfq) === "yes";
+      const { data, usage, callId } = await extractWithClaude(message, lines);
+      read = { usage, callId };
+      fromBody = cleanHeader(data ?? {});
+      cited = data?.sources ?? [];
+      isRfq = subjectHasNumber || data?.is_rfq === "yes";
     } catch (error) {
       // Without the subject numbers there is nothing to go on: retry later.
       if (!subjectHasNumber) throw error;
@@ -226,10 +287,14 @@ export const readIntakeEmail = async (
 
   const header = mergeHeaders(fromSubject, fromBody);
   if (!header.customerRfqNumber && !header.docNumber) {
-    return { header: null, note: "No RFQ No. or DOC No. found.", usage };
+    return { header: null, note: NO_NUMBER_NOTE, ...read };
   }
   if (!isRfq) {
-    return { header: null, note: "Not an RFQ email.", usage };
+    return { header: null, note: "Not an RFQ email.", ...read };
   }
-  return { header, usage };
+  return {
+    header,
+    sources: headerSources(header, fromSubject, cited, lines),
+    ...read,
+  };
 };

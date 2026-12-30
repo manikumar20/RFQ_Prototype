@@ -3,6 +3,7 @@ export {
   closeDatabase,
   getPool,
   type DatabasePool,
+  withTransaction,
 } from "./client.js";
 export {
   DEFAULT_PAGE_SIZE,

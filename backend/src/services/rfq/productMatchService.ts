@@ -224,7 +224,7 @@ export const matchLineItemProducts = async (
         candidates: entry.candidates,
       };
     });
-    const picks = await pickCatalogMatchesWithClaude(requests);
+    const picks = await pickCatalogMatchesWithClaude(requests, item.rfqId);
     const pickByKey = new Map(picks.map((pick) => [pick.key, pick] as const));
 
     for (const entry of pending) {

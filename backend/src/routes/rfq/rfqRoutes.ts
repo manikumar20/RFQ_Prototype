@@ -1,5 +1,11 @@
 import { Router } from "express";
 import {
+  handleCorrectField,
+  handleDownloadRawEmail,
+  handleExtractRfqDocument,
+  handleGetSpecReview,
+  handleRequestClarification,
+  handleVerifyFields,
   handleAssignRfq,
   handleAssignRfqs,
   handleAddLineSupplierMatch,
@@ -30,6 +36,15 @@ import {
   handleUploadRfqDocumentGroup,
 } from "../../controllers/rfq/rfqController.js";
 import {
+  handleCheckSourcing,
+  handleEnquiryTerms,
+  handleFieldException,
+  handleGetSourcing,
+  handleSubmitEnquiries,
+  handleSubmitShortlist,
+  handleSupplierException,
+} from "../../controllers/rfq/sourcingController.js";
+import {
   uploadRfqDocumentFile,
   uploadRfqDocumentGroupFiles,
 } from "../../middleware/rfqDocumentUpload.js";
@@ -39,10 +54,17 @@ import {
 } from "../../middleware/auth.middleware.js";
 import { validate } from "../../validators/_shared/index.js";
 import {
+  clarificationSchema,
+  correctFieldSchema,
+  rfqSnapshotParamsSchema,
+  verifyFieldsSchema,
   assignRfqSchema,
   assignRfqsSchema,
   confirmProductMatchSchema,
-  sendEnquiriesSchema,
+  enquiryIdsSchema,
+  enquiryTermsSchema,
+  fieldExceptionSchema,
+  supplierExceptionSchema,
   supplierIdBodySchema,
   supplierSelectionBodySchema,
   lineItemActiveSchema,
@@ -236,10 +258,60 @@ rfqRouter.get(
   handlePreviewSupplierEnquiries,
 );
 
+// Eligibility, approvals, enquiry versions and delivery of one RFQ.
+rfqRouter.get(
+  "/:id/sourcing",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema }),
+  handleGetSourcing,
+);
+
+rfqRouter.post(
+  "/:id/sourcing/check",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema }),
+  handleCheckSourcing,
+);
+
+rfqRouter.post(
+  "/:id/shortlist/submit",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema }),
+  handleSubmitShortlist,
+);
+
+rfqRouter.post(
+  "/:id/exceptions/supplier",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema, body: supplierExceptionSchema }),
+  handleSupplierException,
+);
+
+rfqRouter.post(
+  "/:id/exceptions/field",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema, body: fieldExceptionSchema }),
+  handleFieldException,
+);
+
+rfqRouter.put(
+  "/:id/enquiries/terms",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema, body: enquiryTermsSchema }),
+  handleEnquiryTerms,
+);
+
+rfqRouter.post(
+  "/:id/enquiries/submit",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema, body: enquiryIdsSchema }),
+  handleSubmitEnquiries,
+);
+
 rfqRouter.post(
   "/:id/enquiries/send",
   requireAuth,
-  validate({ params: rfqIdParamsSchema, body: sendEnquiriesSchema }),
+  validate({ params: rfqIdParamsSchema, body: enquiryIdsSchema }),
   handleSendSupplierEnquiries,
 );
 
@@ -270,6 +342,49 @@ rfqRouter.get(
   requireAuth,
   validate({ params: rfqDocumentParamsSchema }),
   handleDownloadRfqDocument,
+);
+
+// Reads a document that failed, or that came with a follow-up email.
+rfqRouter.post(
+  "/:id/documents/:documentId/extract",
+  requireAuth,
+  validate({ params: rfqDocumentParamsSchema }),
+  handleExtractRfqDocument,
+);
+
+rfqRouter.get(
+  "/:id/sources/:snapshotId/email",
+  requireAuth,
+  validate({ params: rfqSnapshotParamsSchema }),
+  handleDownloadRawEmail,
+);
+
+rfqRouter.get(
+  "/:id/spec-review",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema }),
+  handleGetSpecReview,
+);
+
+rfqRouter.post(
+  "/:id/spec-review/verify",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema, body: verifyFieldsSchema }),
+  handleVerifyFields,
+);
+
+rfqRouter.post(
+  "/:id/spec-review/correct",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema, body: correctFieldSchema }),
+  handleCorrectField,
+);
+
+rfqRouter.post(
+  "/:id/spec-review/clarification",
+  requireAuth,
+  validate({ params: rfqIdParamsSchema, body: clarificationSchema }),
+  handleRequestClarification,
 );
 
 rfqRouter.delete(

@@ -9,9 +9,12 @@
     "start": "node --import tsx src/server.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "accuracy": "node --import tsx scripts/accuracy.ts",
     "db:init": "node --import tsx config/initDb.ts",
     "db:reset": "node --import tsx config/initDb.ts --reset",
     "db:seed": "node --import tsx config/seedDemo.ts",
+    "db:demo": "node --import tsx config/seedCases.ts",
     "db:migrate": "node --import tsx config/runMigrations.ts"
   },
   "engines": {
@@ -44,6 +47,8 @@
     "@types/multer": "^2.2.0",
     "@types/node": "^22.15.21",
     "@types/pg": "^8.15.2",
-    "typescript": "^5.8.3"
+    "embedded-postgres": "17.12.0-beta.19",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2"
   }
 }

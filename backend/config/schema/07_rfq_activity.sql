@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS rfq_activity_logs (
   input_tokens INTEGER,
   output_tokens INTEGER,
   token_usage INTEGER,
-  token_cost NUMERIC(12, 2)
+  token_cost NUMERIC(14, 6)
 );
 
 CREATE INDEX IF NOT EXISTS rfq_activity_logs_rfq_id
@@ -21,8 +21,5 @@ ALTER TABLE rfq_activity_logs
 ALTER TABLE rfq_activity_logs
   ADD COLUMN IF NOT EXISTS token_usage INTEGER;
 ALTER TABLE rfq_activity_logs
-  ADD COLUMN IF NOT EXISTS token_cost NUMERIC(12, 2);
-ALTER TABLE rfq_activity_logs
-  ALTER COLUMN token_cost TYPE NUMERIC(12, 2)
-  USING ROUND(token_cost, 2);
+  ADD COLUMN IF NOT EXISTS token_cost NUMERIC(14, 6);
 

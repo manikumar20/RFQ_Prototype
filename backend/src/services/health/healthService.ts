@@ -10,7 +10,7 @@ export const getHealthStatus = async () => {
     service: "rfq-automation-be",
     database: isDatabaseConnected ? "connected" : "disconnected",
     ai: env.aiMode,
-    mail: "mock",
+    mail: env.mailMode,
     node: process.version,
     timestamp: new Date().toISOString(),
   };

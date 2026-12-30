@@ -37,6 +37,8 @@ import {
   NEW_SUPPLIER_OPTION,
   NewSupplierForm,
 } from "@/components/rfq/NewSupplierForm";
+import { SupplierCheck, supplierCheckOf } from "@/components/rfq/SupplierCheck";
+import type { SourcingView } from "@/types/approvals";
 import type { Supplier, SupplierInput } from "@/types/rfq";
 import { cn } from "@/lib/utils";
 import { CommaListCell, OverflowCell } from "@/components/table/OverflowText";
@@ -64,6 +66,15 @@ type UnifiedSuppliersPanelProps = {
   onCreateSupplier: (lineKey: string, input: SupplierInput) => void;
   /** Where each line stands in the enquiry process. */
   enquiryStateFor: (line: DraftLine) => LineEnquiryState;
+  /** Null while it is loading. */
+  sourcing: SourcingView | null;
+  sourcingBusy: boolean;
+  onRequestException: (
+    lineItemId: number,
+    supplierId: number,
+    reason: string,
+  ) => Promise<boolean>;
+  onSourcingChanged: () => void;
 };
 
 const makerPairs = (line: DraftLine) => {
@@ -131,6 +142,10 @@ export const UnifiedSuppliersPanel = ({
   canCreateSupplier,
   onCreateSupplier,
   enquiryStateFor,
+  sourcing,
+  sourcingBusy,
+  onRequestException,
+  onSourcingChanged,
 }: UnifiedSuppliersPanelProps) => {
   const [openKey, setOpenKey] = useState<string | null>(null);
 
@@ -341,7 +356,7 @@ export const UnifiedSuppliersPanel = ({
                         <p className="mb-2 text-xs text-muted-foreground">
                           Only ticked suppliers get this item in their enquiry.
                         </p>
-                        <ul className="mb-3 divide-y rounded-md border bg-background md:max-w-xl">
+                        <ul className="mb-3 divide-y rounded-md border bg-background md:max-w-3xl">
                           {linked.map((match) => {
                             const busyKey = `${line.key}:${match.supplierId}`;
                             const busy = selectingKey === busyKey;
@@ -350,6 +365,8 @@ export const UnifiedSuppliersPanel = ({
                               SUPPLIER_MATCH_STATUSES.SELECTED;
                             const method =
                               SUPPLIER_MATCH_METHOD_LABELS[match.matchMethod];
+                            const { check, exception, barred } =
+                              supplierCheckOf(sourcing, line.id, match.supplierId);
                             return (
                               <li key={match.supplierId}>
                                 <div className="flex items-center gap-3 px-3 py-2 text-sm">
@@ -358,7 +375,7 @@ export const UnifiedSuppliersPanel = ({
                                   ) : (
                                     <Checkbox
                                       checked={ticked}
-                                      disabled={!canSelect}
+                                      disabled={!canSelect || (barred && !ticked)}
                                       // Unticked suppliers stay listed but get no enquiry.
                                       onCheckedChange={() =>
                                         onSelectSupplier(
@@ -380,6 +397,23 @@ export const UnifiedSuppliersPanel = ({
                                     </span>
                                   ) : null}
                                 </div>
+                                {check ? (
+                                  <SupplierCheck
+                                    supplierName={match.supplierName}
+                                    check={check}
+                                    exception={exception}
+                                    editable={canSelect}
+                                    busy={sourcingBusy}
+                                    onRequestException={(reason) =>
+                                      onRequestException(
+                                        check.lineItemId,
+                                        match.supplierId,
+                                        reason,
+                                      )
+                                    }
+                                    onChanged={onSourcingChanged}
+                                  />
+                                ) : null}
                               </li>
                             );
                           })}

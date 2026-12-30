@@ -1,3 +1,6 @@
+import { withTransaction } from "../../db/_shared/index.js";
+import { recordAudit } from "../../db/audit/auditDb.js";
+import { AUDIT_ACTIONS, AUDIT_ENTITIES, type AuditAction } from "../../types/audit.js";
 import jwt from "jsonwebtoken";
 import {
   env,
@@ -97,6 +100,28 @@ export const rfqMailboxConnectUrl = (provider: string, userId: number) => {
   });
 };
 
+const auditMailbox = (
+  action: AuditAction,
+  userId: number,
+  data: Record<string, unknown> = {},
+) =>
+  recordAudit({
+    actorId: userId,
+    action,
+    entityType: AUDIT_ENTITIES.MAILBOX,
+    entityId: "rfq_intake",
+    data,
+  });
+
+const connectMailbox = (input: Parameters<typeof saveIntakeMailbox>[0]) =>
+  withTransaction(async () => {
+    await saveIntakeMailbox(input);
+    await auditMailbox(AUDIT_ACTIONS.MAILBOX_CONNECTED, input.connectedBy, {
+      provider: input.provider,
+      email: input.email,
+    });
+  });
+
 /** Microsoft callback for a state signed with the RFQ_MAILBOX purpose. */
 export const completeRfqMailboxMicrosoft = async (
   code: string,
@@ -104,7 +129,7 @@ export const completeRfqMailboxMicrosoft = async (
 ) => {
   const tokens = await exchangeMicrosoftCode(code);
   const me = await graphMe(tokens.access_token ?? "");
-  await saveIntakeMailbox({
+  await connectMailbox({
     provider: INTAKE_PROVIDERS.MICROSOFT,
     email: me.email.trim().toLowerCase(),
     displayName: me.displayName,
@@ -147,7 +172,7 @@ export const completeRfqMailboxGoogle = async (code: string, state: string) => {
     );
   }
   const email = await gmailProfileEmail(tokens.access_token ?? "");
-  await saveIntakeMailbox({
+  await connectMailbox({
     provider: INTAKE_PROVIDERS.GMAIL,
     email,
     displayName: email,
@@ -159,8 +184,11 @@ export const completeRfqMailboxGoogle = async (code: string, state: string) => {
   return rfqMailboxConnectedUrl();
 };
 
-export const disconnectRfqMailbox = async () => {
-  await deleteIntakeMailbox();
+export const disconnectRfqMailbox = async (userId: number) => {
+  await withTransaction(async () => {
+    await deleteIntakeMailbox();
+    await auditMailbox(AUDIT_ACTIONS.MAILBOX_DISCONNECTED, userId);
+  });
   Object.assign(lastIntakeCheck, {
     at: null,
     error: "",

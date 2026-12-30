@@ -93,7 +93,8 @@ export type NewFieldSuggestion = CustomFieldDefinition & {
 export type FieldSuggestions = {
   matched: MatchedFieldSuggestion[];
   suggested: NewFieldSuggestion[];
-  usage: { inputTokens: number; outputTokens: number; costUsd: number };
+  /** costUsd is null when the model has no known price. */
+  usage: { inputTokens: number; outputTokens: number; costUsd: number | null };
 };
 
 export type LineItemTemplate = {

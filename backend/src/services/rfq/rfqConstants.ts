@@ -59,6 +59,7 @@ export const RFQ_SOURCES = {
 } as const satisfies Record<string, RfqSource>;
 
 export const DOCUMENT_EXTRACTION_STATUSES = {
+  NOT_STARTED: "NOT_STARTED",
   PENDING: "PENDING",
   RUNNING: "RUNNING",
   COMPLETED: "COMPLETED",

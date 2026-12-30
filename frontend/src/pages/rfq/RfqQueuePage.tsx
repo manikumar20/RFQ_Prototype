@@ -34,6 +34,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  closesIn,
+  NEXT_ACTIONS,
   RFQ_LIST_SORTS,
   RFQ_QUEUE_VIEWS,
   RFQ_SOURCE_LABELS,
@@ -141,7 +143,7 @@ export const RfqQueuePage = ({ view }: RfqQueuePageProps) => {
     selectedIds.includes(rfq.id),
   );
   const columnCount =
-    (canAssign ? 10 : 9) + (view === RFQ_QUEUE_VIEWS.HISTORY ? 3 : 0);
+    (canAssign ? 12 : 11) + (view === RFQ_QUEUE_VIEWS.HISTORY ? 3 : 0);
 
   useEffect(() => {
     setSelectedIds([]);
@@ -333,6 +335,8 @@ export const RfqQueuePage = ({ view }: RfqQueuePageProps) => {
                 : "Date and Time"}
             </TableHead>
             <TableHead>Status</TableHead>
+            <TableHead>Next Action</TableHead>
+            <TableHead>Closes</TableHead>
             <TableHead>Lines</TableHead>
             <TableHead>Assigned</TableHead>
             <TableHead>Email Sub</TableHead>
@@ -395,6 +399,12 @@ export const RfqQueuePage = ({ view }: RfqQueuePageProps) => {
                 >
                   {RFQ_STATUS_LABELS[rfq.status] ?? rfq.status}
                 </span>
+              </TableCell>
+              <TableCell className="whitespace-nowrap">
+                {NEXT_ACTIONS[rfq.status] || "—"}
+              </TableCell>
+              <TableCell className="whitespace-nowrap">
+                {NEXT_ACTIONS[rfq.status] ? closesIn(rfq.closingDate) : dash(rfq.closingDate)}
               </TableCell>
               <TableCell className="whitespace-nowrap tabular-nums">
                 {lineCountLabel(rfq)}

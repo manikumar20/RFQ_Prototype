@@ -1,6 +1,15 @@
 import { Router } from "express";
 import {
+  handleCreateCertificate,
   handleCreateSupplier,
+  handleDeleteCertificate,
+  handleDownloadCertificateDocument,
+  handleImportCertificates,
+  handleListCertificates,
+  handleListRestrictions,
+  handleSaveRestrictions,
+  handleUpdateCertificate,
+  handleUploadCertificateDocument,
   handleDeleteSupplier,
   handleGetSupplier,
   handleGetSupplierCapabilities,
@@ -12,9 +21,14 @@ import {
   requireAdminOrSuperAdmin,
   requireAuth,
 } from "../../middleware/auth.middleware.js";
+import { uploadRfqDocumentFile } from "../../middleware/rfqDocumentUpload.js";
 import { validate } from "../../validators/_shared/index.js";
 import {
+  certificateImportSchema,
+  certificateParamsSchema,
+  certificateSchema,
   listQuerySchema,
+  restrictionsSchema,
   supplierCapabilitiesSchema,
   supplierFormSchema,
   supplierIdParamsSchema,
@@ -43,8 +57,6 @@ supplierRouter.get(
   requireAdminOrSuperAdmin,
   validate({ params: supplierIdParamsSchema }),
   handleGetSupplier,
-  handleGetSupplierCapabilities,
-  handleSaveSupplierCapabilities,
 );
 
 supplierRouter.patch(
@@ -59,6 +71,71 @@ supplierRouter.delete(
   requireAdminOrSuperAdmin,
   validate({ params: supplierIdParamsSchema }),
   handleDeleteSupplier,
+);
+
+supplierRouter.post(
+  "/certificates/import",
+  requireAdminOrSuperAdmin,
+  validate({ body: certificateImportSchema }),
+  handleImportCertificates,
+);
+
+supplierRouter.get(
+  "/:id/certificates",
+  requireAdminOrSuperAdmin,
+  validate({ params: supplierIdParamsSchema }),
+  handleListCertificates,
+);
+
+supplierRouter.post(
+  "/:id/certificates",
+  requireAdminOrSuperAdmin,
+  validate({ params: supplierIdParamsSchema, body: certificateSchema }),
+  handleCreateCertificate,
+);
+
+supplierRouter.patch(
+  "/:id/certificates/:certificateId",
+  requireAdminOrSuperAdmin,
+  validate({ params: certificateParamsSchema, body: certificateSchema }),
+  handleUpdateCertificate,
+);
+
+supplierRouter.delete(
+  "/:id/certificates/:certificateId",
+  requireAdminOrSuperAdmin,
+  validate({ params: certificateParamsSchema }),
+  handleDeleteCertificate,
+);
+
+supplierRouter.post(
+  "/:id/certificates/:certificateId/document",
+  requireAdminOrSuperAdmin,
+  validate({ params: certificateParamsSchema }),
+  uploadRfqDocumentFile,
+  handleUploadCertificateDocument,
+);
+
+supplierRouter.get(
+  "/:id/certificates/:certificateId/document",
+  requireAdminOrSuperAdmin,
+  validate({ params: certificateParamsSchema }),
+  handleDownloadCertificateDocument,
+);
+
+// Categories and regions the supplier cannot supply.
+supplierRouter.get(
+  "/:id/restrictions",
+  requireAdminOrSuperAdmin,
+  validate({ params: supplierIdParamsSchema }),
+  handleListRestrictions,
+);
+
+supplierRouter.put(
+  "/:id/restrictions",
+  requireAdminOrSuperAdmin,
+  validate({ params: supplierIdParamsSchema, body: restrictionsSchema }),
+  handleSaveRestrictions,
 );
 
 // Makers (with spares flag) and categories used by supplier matching.

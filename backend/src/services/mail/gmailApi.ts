@@ -1,19 +1,32 @@
 import {
+  env,
   googleConfigured,
   googleRedirectUri,
 } from "../../config/env.js";
-import type { IntakeMessage } from "../../types/mail.js";
+import type {
+  IntakeAttachment,
+  IntakeMessage,
+  IntakeMessageSource,
+} from "../../types/mail.js";
 import { AppError, HTTP_STATUS } from "../../utils/errors/index.js";
+import {
+  liveGmail,
+  liveGoogleAuthorizeUrl,
+  liveGoogleCode,
+  liveGoogleRefresh,
+} from "../external/liveMail.js";
 import { mockGmail, mockSignInCode, mockTokens } from "../external/mockMail.js";
 import { MAILBOX_MAX_MESSAGES } from "./mailConstants.js";
-import { mailBodyText } from "./microsoftGraph.js";
+import { mailBodyLines } from "./microsoftGraph.js";
 
 const LIST_PAGE_SIZE = 100;
 
 type GmailPart = {
   mimeType?: string;
   headers?: { name?: string; value?: string }[];
-  body?: { data?: string };
+  /** Set on attachments. */
+  filename?: string;
+  body?: { data?: string; attachmentId?: string };
   parts?: GmailPart[];
 };
 
@@ -34,20 +47,22 @@ const requireGoogleConfig = () => {
   }
 };
 
-/** Test mode: skips the Google page and returns straight to our callback. */
+/** The Google sign-in page. Test mode skips it and returns straight to our callback. */
 export const googleAuthorizeUrl = (state: string) => {
   requireGoogleConfig();
+  if (env.mailMode === "live") return liveGoogleAuthorizeUrl(state);
   const params = new URLSearchParams({ code: mockSignInCode(null), state });
   return `${googleRedirectUri()}?${params.toString()}`;
 };
 
-export const exchangeGoogleCode = async (code: string) => mockTokens(code);
+export const exchangeGoogleCode = async (code: string) =>
+  env.mailMode === "live" ? liveGoogleCode(code) : mockTokens(code);
 
 export const refreshGoogleToken = async (refreshToken: string) =>
-  mockTokens(refreshToken);
+  env.mailMode === "live" ? liveGoogleRefresh(refreshToken) : mockTokens(refreshToken);
 
-const gmail = async <T>(_accessToken: string, path: string): Promise<T> =>
-  (await mockGmail(path)) as T;
+const gmail = async <T>(accessToken: string, path: string): Promise<T> =>
+  (await (env.mailMode === "live" ? liveGmail(accessToken, path) : mockGmail(path))) as T;
 
 const decodeBody = (data?: string) =>
   data ? Buffer.from(data, "base64url").toString("utf8") : "";
@@ -75,16 +90,16 @@ const addressOf = (from: string) =>
 const toIntakeMessage = (message: GmailMessage): IntakeMessage | null => {
   if (!message.id) return null;
   const received = Number(message.internalDate);
-  const body =
-    partText(message.payload, "text/plain") ||
-    partText(message.payload, "text/html") ||
-    message.snippet ||
-    "";
+  const plain = partText(message.payload, "text/plain");
+  const html = plain ? "" : partText(message.payload, "text/html");
   return {
     id: message.id,
     subject: headerValue(message.payload, "Subject"),
     fromEmail: addressOf(headerValue(message.payload, "From")),
-    bodyText: mailBodyText(body),
+    bodyText: mailBodyLines(
+      plain || html || message.snippet || "",
+      Boolean(html),
+    ),
     receivedAt: Number.isFinite(received)
       ? new Date(received).toISOString()
       : null,
@@ -131,6 +146,48 @@ export const gmailListInboxSince = async (
     (left, right) =>
       Date.parse(left.receivedAt ?? "") - Date.parse(right.receivedAt ?? ""),
   );
+};
+
+const attachmentParts = (part: GmailPart | undefined): GmailPart[] =>
+  part
+    ? [
+        ...(part.filename ? [part] : []),
+        ...(part.parts ?? []).flatMap(attachmentParts),
+      ]
+    : [];
+
+/** Pictures inside the text, such as a logo in a signature. */
+const isInline = (part: GmailPart) =>
+  /^inline/i.test(headerValue(part, "Content-Disposition"));
+
+export const gmailMessageSource = async (
+  accessToken: string,
+  mailbox: string,
+  messageId: string,
+): Promise<IntakeMessageSource> => {
+  const base = `/users/${encodeURIComponent(mailbox)}/messages/${encodeURIComponent(messageId)}`;
+  const [full, raw] = await Promise.all([
+    gmail<GmailMessage>(accessToken, `${base}?format=full`),
+    gmail<{ raw?: string }>(accessToken, `${base}?format=raw`),
+  ]);
+  if (!raw.raw) throw new Error("Gmail did not return the original email.");
+  const attachments: IntakeAttachment[] = [];
+  for (const part of attachmentParts(full.payload)) {
+    if (isInline(part)) continue;
+    const id = part.body?.attachmentId;
+    const { data } = id
+      ? await gmail<{ data?: string }>(
+          accessToken,
+          `${base}/attachments/${encodeURIComponent(id)}`,
+        )
+      : { data: part.body?.data };
+    attachments.push({
+      name: part.filename ?? "",
+      contentType: part.mimeType ?? "",
+      content: Buffer.from(data ?? "", "base64url"),
+    });
+  }
+  return { raw: Buffer.from(raw.raw, "base64url"), attachments };
 };
 
 /** Address of the mailbox the token belongs to. */

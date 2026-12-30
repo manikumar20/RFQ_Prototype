@@ -3,9 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import multer, { MulterError } from "multer";
 import type { NextFunction, Request, Response } from "express";
+import { env } from "../config/env.js";
 import { AppError, HTTP_STATUS } from "../utils/errors/index.js";
 
-const ALLOWED_EXTENSIONS = [
+export const UPLOAD_EXTENSIONS = [
   ".pdf",
   ".doc",
   ".docx",
@@ -19,12 +20,14 @@ const ALLOWED_EXTENSIONS = [
   ".webp",
 ];
 
-const MAX_FILE_BYTES = 25 * 1024 * 1024;
+export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
-const uploadRoot = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../uploads/rfqs",
-);
+const uploadRoot =
+  env.uploadDir ||
+  path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../uploads/rfqs",
+  );
 
 const ensureUploadRoot = () => {
   fs.mkdirSync(uploadRoot, { recursive: true });
@@ -53,7 +56,7 @@ const uploader = multer({
   limits: { fileSize: MAX_FILE_BYTES },
   fileFilter: (_request, file, callback) => {
     const ext = extensionOf(file.originalname);
-    if (!ALLOWED_EXTENSIONS.includes(ext)) {
+    if (!UPLOAD_EXTENSIONS.includes(ext)) {
       callback(
         AppError(
           HTTP_STATUS.BAD_REQUEST,

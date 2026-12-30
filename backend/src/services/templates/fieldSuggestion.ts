@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import type Anthropic from "@anthropic-ai/sdk";
-import { createClaudeClient } from "../external/claudeClient.js";
+import { z } from "zod";
 import { FIELD_LEVELS, listFieldCatalog } from "../../config/fieldCatalog.js";
 import { env } from "../../config/env.js";
 import {
@@ -14,7 +14,7 @@ import {
   type FieldDataType,
 } from "../../types/templates.js";
 import { AppError, HTTP_STATUS } from "../../utils/errors/index.js";
-import { CLAUDE_MAX_RETRIES, withClaudeSlot } from "../rfq/claudeLimiter.js";
+import { callModel } from "../ai/callModel.js";
 import {
   officePlainText,
   pdfRowText,
@@ -22,6 +22,8 @@ import {
   textIsUsable,
 } from "../rfq/documentText.js";
 import {
+  addTokenUsage,
+  emptyTokenUsage,
   tokenCostUsd,
   type ExtractionTokenUsage,
 } from "../rfq/extractionTokens.js";
@@ -41,8 +43,9 @@ const MAX_SUGGESTIONS = 10;
 /** Parallel runs per upload; a field must appear in most of them. */
 const SUGGESTION_RUNS = 3;
 const TOOL_NAME = "save_field_suggestions";
+const PROMPT_VERSION = "2026-12-29.1";
 const CLAUDE_TIMEOUT_MS = 120_000;
-const MAX_OUTPUT_TOKENS = 3_000;
+const MAX_OUTPUT_TOKENS = 8_000;
 const SAMPLE_VALUE_MAX_CHARS = 200;
 const KEY_SLUG_MAX_CHARS = 50;
 
@@ -83,7 +86,7 @@ export type NewFieldSuggestion = {
 export type FieldSuggestions = {
   matched: MatchedFieldSuggestion[];
   suggested: NewFieldSuggestion[];
-  usage: ExtractionTokenUsage & { costUsd: number };
+  usage: ExtractionTokenUsage & { costUsd: number | null };
 };
 
 const extensionOf = (fileName: string) => {
@@ -213,7 +216,7 @@ const readSample = async (
     // A bounded number of pages is read, so long PDFs stay fast.
     const [textPages] = await splitPdfParts(buffer, TEXT_PAGES);
     if (!textPages) return null;
-    const { text } = await pdfRowText(textPages);
+    const { text } = await pdfRowText(textPages.buffer);
     if (textIsUsable(text)) return textSample(originalName, text);
     const [firstPages] = await splitPdfParts(buffer, SCAN_PAGES);
     if (!firstPages) return null;
@@ -224,7 +227,7 @@ const readSample = async (
         source: {
           type: "base64",
           media_type: "application/pdf",
-          data: firstPages.toString("base64"),
+          data: firstPages.buffer.toString("base64"),
         },
       },
       text: "",
@@ -254,6 +257,11 @@ const CUSTOM_ROLES = [
 
 const text = (value: unknown) =>
   typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+
+const suggestionsSchema = z.object({
+  matched: z.array(z.record(z.unknown())),
+  suggested: z.array(z.record(z.unknown())),
+});
 
 const detectTemplateFields = async (
   filePath: string,
@@ -350,24 +358,21 @@ const detectTemplateFields = async (
     },
   };
 
-  const client = createClaudeClient({ timeout: CLAUDE_TIMEOUT_MS,
-    maxRetries: CLAUDE_MAX_RETRIES,
-  });
   const ask = () =>
-    withClaudeSlot(() =>
-      client.messages.create({
-        model: env.fieldSuggestionModel,
-        max_tokens: MAX_OUTPUT_TOKENS,
-        tools: [tool],
-        tool_choice: { type: "tool", name: TOOL_NAME },
-        messages: [
-          {
-            role: "user",
-            content: [
-              sample.block,
-              {
-                type: "text",
-                text: [
+    callModel({
+      purpose: "template_field_suggestion",
+      promptVersion: PROMPT_VERSION,
+      model: env.fieldSuggestionModel,
+      maxTokens: MAX_OUTPUT_TOKENS,
+      effort: "low",
+      timeoutMs: CLAUDE_TIMEOUT_MS,
+      output: { tool, schema: suggestionsSchema },
+      rfqId: null,
+      content: [
+        sample.block,
+        {
+          type: "text",
+          text: [
                   `This is the start of a sample customer RFQ ("${originalName}"). We are setting up a line-item template for documents like it. Every buy line has the same fields, so the first few lines are enough.`,
                   "Our field catalogue:",
                   catalogText,
@@ -375,13 +380,10 @@ const detectTemplateFields = async (
                   "matched: every catalogue field, always-included ones too, that the buy lines show a value for (a column, a label in each item block, or a row in the item's long text). A manufacturer part number (MPN, Mfr Part No, Manufacturer Number) belongs to manufacturers. Skip fields the document does not show.",
                   "suggested: data printed per buy line that no catalogue field covers. Only line-item data the buyer gives, never RFQ header details (RFQ number, buyer, dates, Incoterm), commercial terms, bid-form boxes the supplier must fill in (price, lead time, offered make), or page headers. Never suggest something a catalogue field already covers under another name.",
                   "Suggest only values the document prints under their own column heading or their own label on each buy line. Do not split the item description or its specification text into parts (size, material, rating, model, dimensions): Short Description, Technical Specification and Specifications already hold those. Return an empty list when nothing is missing — that is the usual answer.",
-                ].join("\n"),
-              },
-            ],
-          },
-        ],
-      }),
-    );
+          ].join("\n"),
+        },
+      ],
+    });
 
   // Sampling cannot be pinned on current models, so the same document can
   // come back slightly different. Ask several times at once and keep only
@@ -396,35 +398,17 @@ const detectTemplateFields = async (
     throw (settled[0] as PromiseRejectedResult).reason;
   }
   const usage: ExtractionTokenUsage = {
-    inputTokens: 0,
-    outputTokens: 0,
+    ...emptyTokenUsage(),
     model: env.fieldSuggestionModel,
   };
-  responses.forEach((response) => {
-    usage.inputTokens += response.usage.input_tokens ?? 0;
-    usage.outputTokens += response.usage.output_tokens ?? 0;
-  });
+  responses.forEach((response) => addTokenUsage(usage, response.usage));
   console.info(
     `Template field suggestion for "${originalName}": ${responses.length} runs, ${usage.inputTokens} in / ${usage.outputTokens} out tokens.`,
   );
   const majority = Math.floor(responses.length / 2) + 1;
-  const runs = responses.map((response) => {
-    const call = response.content.find(
-      (block) => block.type === "tool_use" && block.name === TOOL_NAME,
-    );
-    const raw = (call?.type === "tool_use" ? call.input : {}) as {
-      matched?: unknown[];
-      suggested?: unknown[];
-    };
-    return {
-      matched: (raw.matched ?? []).map(
-        (item) => (item ?? {}) as Record<string, unknown>,
-      ),
-      suggested: (raw.suggested ?? []).map(
-        (item) => (item ?? {}) as Record<string, unknown>,
-      ),
-    };
-  });
+  const runs = responses.flatMap((response) =>
+    response.data ? [response.data] : [],
+  );
 
   // Catalogue fields: kept when most runs found them, in catalogue order.
   const byKey = new Map(catalog.map((entry) => [entry.key, entry]));

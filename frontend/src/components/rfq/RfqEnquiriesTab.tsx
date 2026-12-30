@@ -2,6 +2,7 @@ import { EnquiryPacksPanel } from "@/components/rfq/EnquiryPacksPanel";
 import { RestrictionCard } from "@/components/rfq/RfqPrimitives";
 import type { DraftLine } from "@/lib/rfqDraft";
 import type { SupplierEnquiry } from "@/types/rfq";
+import type { EnquiryState } from "@/types/approvals";
 
 type RfqEnquiriesTabProps = {
   matchingRunning: boolean;
@@ -11,13 +12,14 @@ type RfqEnquiriesTabProps = {
   lines: DraftLine[];
   /** Lower-cased search over supplier, Line No. and Product Name. */
   query: string;
-  resendingId: number | null;
+  states: EnquiryState[];
   onSetItems: (
     supplierId: number,
     lineKeys: string[],
     selected: boolean,
   ) => void;
-  onResend: (enquiryId: number) => void;
+  onEditTerms: (enquiryId: number) => void;
+  onChanged: () => void;
 };
 
 export const RfqEnquiriesTab = ({
@@ -27,9 +29,10 @@ export const RfqEnquiriesTab = ({
   enquiries,
   lines,
   query,
-  resendingId,
+  states,
   onSetItems,
-  onResend,
+  onEditTerms,
+  onChanged,
 }: RfqEnquiriesTabProps) => {
   if (matchingRunning) {
     return (
@@ -60,9 +63,10 @@ export const RfqEnquiriesTab = ({
       enquiries={enquiries}
       lines={lines}
       query={query}
-      resendingId={resendingId}
+      states={states}
       onSetItems={onSetItems}
-      onResend={onResend}
+      onEditTerms={onEditTerms}
+      onChanged={onChanged}
     />
   );
 };
